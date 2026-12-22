@@ -1,0 +1,290 @@
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+
+let directory, cluster, db, server, storage, api, started;
+const objects = new Map();
+async function listen(server) {
+	server.listen(0, '127.0.0.1');
+	await once(server, 'listening');
+	return 'http://127.0.0.1:' + server.address().port;
+}
+before(async () => {
+	directory = await mkdtemp(join(tmpdir(), 'vt-'));
+	cluster = join(directory, 'db');
+	execFileSync('initdb', [
+		'-D',
+		cluster,
+		'-A',
+		'trust',
+		'-U',
+		'tester',
+		'--no-locale',
+		'--encoding=UTF8',
+	]);
+	execFileSync('pg_ctl', [
+		'-D',
+		cluster,
+		'-l',
+		join(directory, 'postgres.log'),
+		'-o',
+		`-F -k "${directory}" -h ''`,
+		'-w',
+		'start',
+	]);
+	started = true;
+	storage = createServer(async (req, res) => {
+		const chunks = [];
+		for await (const chunk of req) chunks.push(chunk);
+		if (req.method === 'PUT')
+			objects.set(req.url.split('?')[0], Buffer.concat(chunks));
+		if (req.method === 'DELETE') objects.delete(req.url.split('?')[0]);
+		res.end();
+	});
+	Object.assign(process.env, {
+		NODE_ENV: 'test',
+		DB_USER: 'tester',
+		DB_PASSWORD: 'unused',
+		DB_HOST: directory,
+		DB_PORT: '5432',
+		DATABASE: 'postgres',
+		LOCAL_FRONTEND_URL: 'http://localhost:3000',
+		JWT_SECRET: 'test-only',
+		S3_ENDPOINT: await listen(storage),
+		S3_BUCKET_NAME: 'test-bucket',
+		S3_REGION: 'us-east-1',
+		S3_ACCESS_KEY_ID: 'fixture',
+		S3_SECRET_ACCESS_KEY: 'fixture',
+	});
+	const database = await import('../db.js');
+	db = database.db;
+	await database.initializeDatabase();
+	const { createApp } = await import('../app.js');
+	server = createServer(createApp());
+	api = (await listen(server)) + '/api';
+});
+after(async () => {
+	await db?.end();
+	storage?.close();
+	server?.close();
+	if (started)
+		execFileSync('pg_ctl', ['-D', cluster, '-m', 'fast', '-w', 'stop']);
+	if (directory) await rm(directory, { recursive: true, force: true });
+});
+
+function client() {
+	let cookie = '';
+	return async (path, status = 200, method = 'GET', body) => {
+		const form = body instanceof FormData;
+		const response = await fetch(api + path, {
+			method,
+			headers: {
+				cookie,
+				...(form ? {} : { 'content-type': 'application/json' }),
+			},
+			body: form ? body : JSON.stringify(body),
+		});
+		const data = await response.text();
+		assert.equal(
+			response.status,
+			status,
+			method + ' ' + path + ' ' + data.slice(0, 200),
+		);
+		if (response.headers.has('set-cookie'))
+			cookie = response.headers.get('set-cookie').split(';')[0];
+		return data ? JSON.parse(data) : null;
+	};
+}
+const image = new Blob(
+	[
+		Buffer.from(
+			'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+			'base64',
+		),
+	],
+	{ type: 'image/png' },
+);
+async function account(login) {
+	const call = client();
+	const password = 'sample-password';
+	await call('/auth/sign_up', 201, 'POST', {
+		login,
+		password,
+		passwordConfirmation: password,
+	});
+	const session = await call('/auth/sign_in', 200, 'POST', { login, password });
+	assert.equal(session.channelId, null);
+	const form = new FormData();
+	form.set('name', login);
+	form.set('description', 'channel');
+	form.set('userId', '999');
+	form.set('avatarFile', image, 'avatar.png');
+	form.set('bannerFile', image, 'banner.png');
+	const { id } = await call('/channels', 201, 'POST', form);
+	assert.equal((await call('/auth/check_token')).channelId, id);
+	assert.equal((await call('/me/channels'))[0].id, id);
+	return { call, id };
+}
+
+test('Guest can read public content. Private content and mutations require ownership', async () => {
+	const guest = client();
+	const { call: owner, id } = await account('creator');
+	const { call: viewer, id: other } = await account('viewer');
+	const channel = '/channels/' + id;
+	const page = '?page=1&limit=30';
+	const upload = channel + '/videos/upload';
+	await guest(upload, 401, 'POST');
+	await viewer(upload, 403, 'POST');
+	const form = new FormData();
+	form.set('title', 'Sample');
+	form.set('description', 'Description');
+	form.set('previewFile', image, 'preview.png');
+	form.set('videoFile', new Blob(['bad'], { type: 'video/webm' }), 'bad.webm');
+	await owner(upload, 415, 'POST', form);
+	const bytes = await readFile(new URL('fixtures/tiny.webm', import.meta.url));
+	form.set(
+		'videoFile',
+		new Blob([bytes], { type: 'video/webm' }),
+		'sample.webm',
+	);
+	const { id: video } = await owner(upload, 201, 'POST', form);
+	const path = '/videos/' + video;
+	const detail = await guest(path);
+	assert.equal(detail.isLiked, false);
+	assert.equal(detail.channel.name, 'creator');
+	const media = new URL(detail.videoUrl);
+	assert.ok(media.searchParams.has('X-Amz-Signature'));
+	assert.deepEqual(objects.get(media.pathname), bytes);
+	assert.equal((await guest(channel)).videosCount, 1);
+	const feed = await guest('/videos' + page);
+	assert.equal(feed.items[0].videoUrl, undefined);
+	assert.equal(feed.items[0].id, video);
+	await guest('/videos?page=1&limit=1000', 400);
+	await guest(path, 401, 'DELETE');
+	await viewer(path, 404, 'DELETE');
+	await viewer(channel + path + '/visibility', 403, 'PATCH', {
+		visibility: 'private',
+	});
+	await viewer(channel + '/history' + page, 403);
+	await viewer(path + '/stats?metricType=view', 404);
+	const my = '/channels/' + other;
+	await viewer(my + path + '/like', 204, 'POST');
+	await viewer(my + path + '/watchLater', 204, 'POST');
+	await viewer(my + path + '/history', 204, 'POST');
+	await viewer(my + path + '/history', 204, 'POST');
+	assert.equal((await viewer(my + '/history' + page)).totalItems, 1);
+	assert.equal((await viewer(path)).views, 2);
+	const end = Date.now() + 1000;
+	const stats = (step, count) =>
+		'?startDate=' +
+		new Date(end - step * count).toISOString() +
+		'&endDate=' +
+		new Date(end).toISOString();
+	const hours = await owner(
+		path + '/stats' + stats(3600000, 24) + '&metricType=view&granularity=hour',
+	);
+	assert.equal(hours.length, 24);
+	assert.equal(hours[23].value, 2);
+	assert.equal(hours[22].value, 0);
+	assert.equal(
+		new Date(hours[1].timestamp) - new Date(hours[0].timestamp),
+		3600000,
+	);
+	const days = await owner(
+		path + '/stats' + stats(86400000, 7) + '&metricType=like&granularity=day',
+	);
+	assert.equal(days.length, 7);
+	assert.equal(days[6].value, 1);
+	await owner(path + '/stats?metricType=view&granularity=invalid', 400);
+	assert.equal((await viewer(path)).isLiked, true);
+	assert.equal((await guest(path)).isLiked, false);
+	await viewer('/subscriptions', 201, 'POST', {
+		subscriberChannelId: other,
+		subscribeToChannelId: id,
+	});
+	assert.ok((await viewer(my + '/subscribed' + page)).items[0].createdAt);
+	const body = { videoId: video, channelId: other, text: 'comment' };
+	const parent = await viewer('/comments', 201, 'POST', body);
+	await viewer('/comments', 201, 'POST', {
+		...body,
+		parentCommentId: parent.id,
+	});
+	assert.equal(
+		(await guest('/comments/' + video + page)).items[0].repliesCount,
+		1,
+	);
+	const thread = '/comments/' + parent.id + '/replies';
+	assert.equal((await guest(thread)).length, 1);
+	await owner(channel + path + '/visibility', 204, 'PATCH', {
+		visibility: 'private',
+	});
+	await guest(path, 404);
+	await viewer(path, 404);
+	await guest(thread, 404);
+	await viewer('/comments', 404, 'POST', body);
+	for (const list of [
+		'/videos',
+		channel + '/videos',
+		my + '/liked',
+		my + '/watchLater',
+		my + '/history',
+		my + '/subscribed',
+	]) {
+		const result = await viewer(list + page);
+		assert.deepEqual(result.items, []);
+		assert.equal(result.totalItems, 0);
+	}
+	assert.equal(
+		(await owner(channel + '/my-videos' + page)).items[0].visibility,
+		'private',
+	);
+	assert.equal((await owner(path)).id, video);
+	await owner(path, 204, 'DELETE');
+	await owner(channel, 204, 'DELETE');
+	assert.equal((await owner('/auth/check_token')).channelId, null);
+	await owner('/auth/sign_out', 204, 'POST');
+	assert.equal(await owner('/auth/check_token'), null);
+});
+
+test('selection only accepts owned channels and deletion chooses a valid fallback', async () => {
+	const { call, id } = await account('switcher');
+	const { call: second } = await account('other');
+	const form = new FormData();
+	form.set('name', 'another channel');
+	form.set('description', 'description');
+	form.set('avatarFile', image, 'avatar.png');
+	form.set('bannerFile', image, 'banner.png');
+	const { id: additional } = await call('/channels', 201, 'POST', form);
+	assert.equal((await call('/auth/check_token')).channelId, additional);
+	await second('/channels/select/' + id, 403, 'POST');
+	await call('/channels/select/' + id, 200, 'POST');
+	assert.equal((await call('/auth/check_token')).channelId, id);
+	await call('/channels/' + id, 204, 'DELETE');
+	assert.equal((await call('/auth/check_token')).channelId, additional);
+	const size = objects.size;
+	await call('/channels', 409, 'POST', form);
+	assert.equal(
+		objects.size,
+		size,
+		'temporary objects are removed when the insert fails',
+	);
+});
+
+test('session and protected endpoints handle absent or expired cookies', async () => {
+	const guest = client();
+	assert.equal(await guest('/auth/check_token'), null);
+	await guest('/me/channels', 401);
+	await guest('/channels', 401, 'POST');
+	await guest('/comments', 401, 'POST', {});
+	await guest('/subscriptions', 401, 'POST', {});
+	const result = await fetch(api + '/auth/check_token', {
+		headers: { cookie: 'authToken=expired' },
+	});
+	assert.equal(await result.json(), null);
+	assert.match(result.headers.get('set-cookie'), /Expires=Thu, 01 Jan 1970/);
+});
