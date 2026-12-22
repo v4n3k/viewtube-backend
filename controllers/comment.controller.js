@@ -1,27 +1,18 @@
 import { db } from '../db.js';
-import { validateAuthToken, validateChannelId } from '../utils/utils.js';
+import { ApiError, id, pagination } from '../utils/utils.js';
+import { mediaUrl } from '../utils/uploads.js';
 
 class CommentController {
 	async getCommentsByVideoId(req, res) {
 		const { videoId } = req.params;
-		const { page, limit } = req.query;
-
-		const parsedPage = parseInt(page, 10);
-		const parsedLimit = parseInt(limit, 10);
-
-		if (!videoId) {
-			return res.status(400).json({ error: 'Missing required video id' });
-		}
-
-		if (isNaN(parsedPage) || isNaN(parsedLimit) || parsedPage <= 0 || parsedLimit <= 0) {
-			return res.status(400).json({ error: 'Page and limit must be positive numbers' });
-		}
-
-		const offset = (parsedPage - 1) * parsedLimit;
-
+		const {
+			page: parsedPage,
+			limit: parsedLimit,
+			offset,
+		} = pagination(req.query);
 		const countResult = await db.query(
 			`SELECT COUNT(*) FROM comments WHERE "videoId" = $1 AND "parentCommentId" IS NULL`,
-			[videoId]
+			[videoId],
 		);
 
 		const totalItems = parseInt(countResult.rows[0].count, 10);
@@ -29,7 +20,7 @@ class CommentController {
 
 		if (parsedPage > totalPages && totalPages > 0) {
 			return res.json({
-				comments: [],
+				items: [],
 				currentPage: parsedPage,
 				totalPages: totalPages,
 				totalItems: totalItems,
@@ -59,39 +50,40 @@ class CommentController {
 				WHERE
 					c."parentCommentId" IS NULL AND c."videoId" = $1
 				ORDER BY
-					c."createdAt" DESC
+					c."createdAt" DESC,c.id DESC
 				LIMIT $2 OFFSET $3;
   		`,
-			[videoId, parsedLimit, offset]
+			[videoId, parsedLimit, offset],
 		);
 
-		const comments = commentsResult.rows.map(row => {
-			const channel = {
-				id: row.channelId,
-				name: row.channelName,
-				description: row.channelDescription,
-				avatarUrl: row.channelAvatarUrl,
-				author: {
-					id: row.commenterUserId,
-					name: row.commenterUsername,
-					avatarUrl: row.commenterAvatarUrl,
-				},
-			};
+		const comments = await Promise.all(
+			commentsResult.rows.map(async (row) => {
+				const channel = {
+					id: row.channelId,
+					name: row.channelName,
+					description: row.channelDescription,
+					avatarUrl: await mediaUrl(row.channelAvatarUrl),
+					author: {
+						id: row.commenterUserId,
+						name: row.commenterUsername,
+						avatarUrl: await mediaUrl(row.commenterAvatarUrl),
+					},
+				};
 
-			return {
-				id: row.commentId,
-				videoId: row.commentVideoId,
-				text: row.commentText,
-				createdAt: row.commentCreatedAt,
-				parentCommentId: row.parentCommentId,
-				channel: channel,
-				repliesCount: parseInt(row.repliesCount, 10),
-			};
-		});
-
+				return {
+					id: row.commentId,
+					videoId: row.commentVideoId,
+					text: row.commentText,
+					createdAt: row.commentCreatedAt,
+					parentCommentId: row.parentCommentId,
+					channel: channel,
+					repliesCount: parseInt(row.repliesCount, 10),
+				};
+			}),
+		);
 
 		res.json({
-			comments: comments,
+			items: comments,
 			currentPage: parsedPage,
 			totalPages: totalPages,
 			totalItems: totalItems,
@@ -127,33 +119,35 @@ class CommentController {
 				WHERE
 					c."parentCommentId" = $1
 				ORDER BY
-					c."createdAt" DESC;
+					c."createdAt" DESC,c.id DESC;
 			`,
-			[commentId]
+			[commentId],
 		);
 
-		const replies = repliesResult.rows.map(row => {
-			const channel = {
-				id: row.channelId,
-				name: row.channelName,
-				description: row.channelDescription,
-				avatarUrl: row.channelAvatarUrl,
-				author: {
-					id: row.commenterUserId,
-					name: row.commenterUsername,
-					avatarUrl: row.commenterAvatarUrl,
-				},
-			};
+		const replies = await Promise.all(
+			repliesResult.rows.map(async (row) => {
+				const channel = {
+					id: row.channelId,
+					name: row.channelName,
+					description: row.channelDescription,
+					avatarUrl: await mediaUrl(row.channelAvatarUrl),
+					author: {
+						id: row.commenterUserId,
+						name: row.commenterUsername,
+						avatarUrl: await mediaUrl(row.commenterAvatarUrl),
+					},
+				};
 
-			return {
-				id: row.commentId,
-				videoId: row.commentVideoId,
-				text: row.commentText,
-				createdAt: row.commentCreatedAt,
-				parentCommentId: row.parentCommentId,
-				channel: channel,
-			};
-		});
+				return {
+					id: row.commentId,
+					videoId: row.commentVideoId,
+					text: row.commentText,
+					createdAt: row.commentCreatedAt,
+					parentCommentId: row.parentCommentId,
+					channel: channel,
+				};
+			}),
+		);
 
 		res.json(replies);
 	}
@@ -165,19 +159,22 @@ class CommentController {
 			return res.status(400).json({ error: 'Missing required fields' });
 		}
 
-		validateAuthToken(req);
-		await validateChannelId(req, channelId);
-
-		const comment = await db.query(
-			`INSERT INTO comments 
-				("videoId", text, "channelId", "parentCommentId") 
-				VALUES ($1, $2, $3, $4)
-			RETURNING *`,
-			[videoId, text, channelId, parentCommentId]
+		if (typeof text !== 'string' || !text.trim() || text.length > 5000)
+			throw new ApiError(400, 'Invalid comment');
+		if (parentCommentId != null) {
+			const { rowCount } = await db.query(
+				'SELECT 1 FROM comments WHERE id=$1 AND "videoId"=$2 AND "parentCommentId" IS NULL',
+				[id(parentCommentId), id(videoId)],
+			);
+			if (!rowCount) throw new ApiError(400, 'Invalid comment thread');
+		}
+		const {
+			rows: [comment],
+		} = await db.query(
+			'INSERT INTO comments ("videoId",text,"channelId","parentCommentId") VALUES ($1,$2,$3,$4) RETURNING id',
+			[videoId, text.trim(), channelId, parentCommentId],
 		);
-
 		res.status(201).json(comment);
 	}
 }
-
 export default new CommentController();

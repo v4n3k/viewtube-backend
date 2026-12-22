@@ -1,40 +1,76 @@
 import express from 'express';
-import multer from 'multer';
-import { default as VideoController } from '../controllers/video.controller.js';
-import { handleError } from '../utils/utils.js';
+import video from '../controllers/video.controller.js';
+import { handleError as route } from '../utils/utils.js';
+import { ownChannel, ownVideo, readableVideo } from '../utils/session.js';
+import { uploadFiles } from '../utils/uploads.js';
 
 export const router = express.Router();
+router.get('/videos', route(video.getRecommendedVideos));
+router.get('/videos/:videoId', route(video.getVideoById));
+router.get('/channels/:channelId/videos', route(video.getVideosByChannelId));
+router.get(
+	'/channels/:channelId/my-videos',
+	ownChannel,
+	route(video.getMyVideos),
+);
+router.get(
+	'/channels/:channelId/watchLater',
+	ownChannel,
+	route(video.getWatchLaterVideosByChannelId),
+);
+router.get(
+	'/channels/:channelId/history',
+	ownChannel,
+	route(video.getHistoryVideosByChannelId),
+);
+router.get(
+	'/channels/:channelId/liked',
+	ownChannel,
+	route(video.getLikedVideosByChannelId),
+);
+router.get(
+	'/channels/:channelId/subscribed',
+	ownChannel,
+	route(video.getSubscriptionVideos),
+);
 
-const upload = multer({
-	storage: multer.memoryStorage(),
-	limits: {
-		fileSize: 1000 * 1024 * 1024 // 1000MB
-	}
-});
-
-router.get('/videos', handleError(VideoController.getRecommendedVideos));
-router.get('/channels/:channelId/videos/:videoId', handleError(VideoController.getVideoById));
-router.get('/channels/:channelId/videos', handleError(VideoController.getVideosByChannelId));
-router.get('/channels/:channelId/watchLater', handleError(VideoController.getWatchLaterVideosByChannelId));
-router.get('/channels/:channelId/history', handleError(VideoController.getHistoryVideosByChannelId));
-router.get('/channels/:channelId/liked', handleError(VideoController.getLikedVideosByChannelId));
-router.get('/channels/:channelId/subscribed', handleError(VideoController.getSubscriptionVideos));
-router.post('/channels/:channelId/videos/:videoId/watchLater', handleError(VideoController.addToWatchLater));
-router.delete('/channels/:channelId/videos/:videoId/watchLater', handleError(VideoController.deleteFromWatchLater));
-router.post('/channels/:channelId/videos/:videoId/like', handleError(VideoController.likeVideo));
-router.delete('/channels/:channelId/videos/:videoId/unlike', handleError(VideoController.unlikeVideo));
-router.post('/channels/:channelId/videos/:videoId/dislike', handleError(VideoController.dislikeVideo));
-router.delete('/channels/:channelId/videos/:videoId/undislike', handleError(VideoController.undislikeVideo));
-router.post('/channels/:channelId/videos/:videoId/history', handleError(VideoController.addVideoToHistory));
-router.delete('/channels/:channelId/videos/:videoId/history', handleError(VideoController.deleteVideoFromHistory));
-router.patch('/channels/:channelId/videos/:videoId/visibility', handleError(VideoController.toggleVisibility));
+const action = '/channels/:channelId/videos/:videoId/';
+router.post(
+	action + 'watchLater',
+	ownChannel,
+	readableVideo,
+	route(video.addToWatchLater),
+);
+router.delete(
+	action + 'watchLater',
+	ownChannel,
+	route(video.deleteFromWatchLater),
+);
+router.post(action + 'like', ownChannel, readableVideo, route(video.likeVideo));
+router.delete(action + 'unlike', ownChannel, route(video.unlikeVideo));
+router.post(
+	action + 'dislike',
+	ownChannel,
+	readableVideo,
+	route(video.dislikeVideo),
+);
+router.delete(action + 'undislike', ownChannel, route(video.undislikeVideo));
+router.post(
+	action + 'history',
+	ownChannel,
+	readableVideo,
+	route(video.addVideoToHistory),
+);
+router.delete(
+	action + 'history',
+	ownChannel,
+	route(video.deleteVideoFromHistory),
+);
+router.patch(action + 'visibility', ownChannel, route(video.toggleVisibility));
 router.post(
 	'/channels/:channelId/videos/upload',
-	upload.fields([
-		{ name: 'videoFile', maxCount: 1 },
-		{ name: 'previewFile', maxCount: 1 }
-	]),
-	handleError(VideoController.uploadVideo)
+	ownChannel,
+	...uploadFiles(['videoFile', 'previewFile'], video.uploadVideo),
 );
-router.get('/videos/:videoId/stats', handleError(VideoController.getVideoStats));
-router.delete('/videos/:videoId', handleError(VideoController.deleteVideo));
+router.get('/videos/:videoId/stats', ownVideo, route(video.getVideoStats));
+router.delete('/videos/:videoId', ownVideo, route(video.deleteVideo));

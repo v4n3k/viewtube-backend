@@ -1,26 +1,20 @@
 import express from 'express';
-import multer from 'multer';
-import ChannelController from '../controllers/channel.controller.js';
-import { handleError } from '../utils/utils.js';
+import channel from '../controllers/channel.controller.js';
+import { handleError as route } from '../utils/utils.js';
+import { ownChannel, requireUser } from '../utils/session.js';
+import { uploadFiles } from '../utils/uploads.js';
 
 export const router = express.Router();
-
-const upload = multer({
-	storage: multer.memoryStorage(),
-	limits: {
-		fileSize: 100 * 1024 * 1024 // 100MB
-	}
-});
-
-router.get('/channels/:requestedChannelId/by/:requesterChannelId', handleError(ChannelController.getChannelById));
-router.get(`/users/:userId/channels`, handleError(ChannelController.getChannelsByUserId));
+router.get('/channels/:channelId', route(channel.getChannelById));
+router.get('/me/channels', requireUser, route(channel.getChannelsByUserId));
 router.post(
 	'/channels',
-	upload.fields([
-		{ name: 'avatarFile', maxCount: 1 },
-		{ name: 'bannerFile', maxCount: 1 }
-	]),
-	handleError(ChannelController.createChannel)
+	requireUser,
+	...uploadFiles(['avatarFile', 'bannerFile'], channel.createChannel),
 );
-router.get('/channels/select/:channelId', handleError(ChannelController.selectChannel));
-router.delete('/channels/:channelId', handleError(ChannelController.deleteChannel));
+router.post(
+	'/channels/select/:channelId',
+	ownChannel,
+	route(channel.selectChannel),
+);
+router.delete('/channels/:channelId', ownChannel, route(channel.deleteChannel));

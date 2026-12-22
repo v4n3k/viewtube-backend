@@ -1,82 +1,56 @@
-import jwt from 'jsonwebtoken';
-import { db } from '../db.js';
+export function env(name) {
+	const value = process.env[name];
+	if (!value) throw new Error('Missing configuration: ' + name);
+	return value;
+}
 
-export const env = varName => {
-	const varValue = process.env[varName];
-
-	if (!varValue) {
-		throw new Error(`Environment variable ${varName} is not set`);
+export class ApiError extends Error {
+	constructor(status, message) {
+		super(message);
+		this.status = status;
 	}
+}
 
-	return varValue;
-};
+export const handleError = (fn) => (req, res, next) =>
+	Promise.resolve()
+		.then(() => fn(req, res, next))
+		.catch(next);
 
-export const validateAuthToken = req => {
-	try {
-		const token = req.cookies.authToken;
+export function errorHandler(error, req, res, next) {
+	if (res.headersSent) return next(error);
+	if (error instanceof ApiError)
+		return res.status(error.status).json({ error: error.message });
+	if (error.name === 'MulterError' || error.type === 'entity.too.large')
+		return res
+			.status(
+				error.code === 'LIMIT_FILE_SIZE' || error.status === 413 ? 413 : 400,
+			)
+			.json({ error: 'Invalid upload or request size' });
+	if (error.code === '23505')
+		return res.status(409).json({ error: 'Already exists' });
+	if (
+		['23503', '22P02', '22001', '22003'].includes(error.code) ||
+		error.status === 400
+	)
+		return res.status(400).json({ error: 'Invalid request' });
+	console.error('Request failed', req.method, req.path, error);
+	res.status(500).json({ error: 'Internal server error' });
+}
 
-		if (!token) {
-			throw new Error('Authentication required');
-		}
+export function id(value) {
+	if (
+		!['number', 'string'].includes(typeof value) ||
+		!/^\d+$/.test(String(value)) ||
+		Number(value) < 1 ||
+		Number(value) > 2147483647
+	)
+		throw new ApiError(400, 'Invalid ID');
+	return Number(value);
+}
 
-		jwt.verify(token, env('JWT_SECRET'), err => {
-			if (err) {
-				throw new Error('Invalid token');
-			}
-		});
-
-		return true;
-	} catch (err) {
-		throw err;
-	}
-};
-
-export const validateChannelId = async (req, channelId) => {
-	try {
-		if (!channelId) {
-			throw new Error('Channel ID is required');
-		}
-
-		const token = req.cookies.authToken;
-
-		if (!token) {
-			throw new Error('Authentication required');
-		}
-
-		jwt.verify(token, env('JWT_SECRET'), err => {
-			if (err) {
-				throw new Error('Invalid token');
-			}
-		});
-
-		const decodedToken = jwt.decode(token);
-
-		const userId = decodedToken.userId;
-
-		const result = await db.query(
-			'SELECT id FROM channels WHERE id = $1 AND "userId" = $2',
-			[channelId, userId]
-		);
-
-		if (result.rows.length === 0) {
-			throw new Error('Unauthorized');
-		}
-
-		return true;
-	} catch (err) {
-		throw err;
-	}
-};
-
-export const handleError = fn => async (req, res, next) => {
-	try {
-		await fn(req, res, next);
-	} catch (err) {
-		console.error('Error in async controller:', err);
-
-		res.status(500).json({
-			error: err,
-			message: err.message || 'Internal Server Error',
-		});
-	}
-};
+export function pagination(query) {
+	const page = id(query.page),
+		limit = id(query.limit);
+	if (limit > 100) throw new ApiError(400, 'Limit must not exceed 100');
+	return { page, limit, offset: (page - 1) * limit };
+}

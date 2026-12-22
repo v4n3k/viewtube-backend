@@ -1,809 +1,264 @@
-import ffmpeg from 'fluent-ffmpeg';
-import fs from 'fs';
-import { dirname, join } from 'path';
-import { fileURLToPath } from 'url';
-import { v4 as uuidv4 } from 'uuid';
-import { s3 } from '../config/s3.js';
 import { db } from '../db.js';
-import { env, validateAuthToken, validateChannelId } from '../utils/utils.js';
+import { ApiError, id, pagination } from '../utils/utils.js';
+import { mediaUrl, storeMedia, videoDuration } from '../utils/uploads.js';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = dirname(__filename);
+const publicOnly = "v.visibility='public'";
+const listFields = `v.id,v.title,v.description,v."previewUrl",v.duration,v.views,v."createdAt",v.visibility,
+ c.id AS "channelId",c.name AS "channelName",c."avatarUrl" AS "channelAvatar"`;
 
-async function getVideoDuration(filePath) {
-	return new Promise((resolve, reject) => {
-		ffmpeg.ffprobe(filePath, (err, metadata) => {
-			if (err) return reject(err);
-
-			const duration = metadata.format.duration;
-			resolve(Math.floor(duration));
-		});
+// Only internal SQL fragments go into the template. All request values are parameters.
+async function listVideos(
+	req,
+	res,
+	{ join = '', where = publicOnly, order = 'v."createdAt"', mine = false } = {},
+) {
+	const { page, limit, offset } = pagination(req.query);
+	const params = req.params.channelId ? [id(req.params.channelId)] : [];
+	const from = `FROM videos v JOIN channels c ON c.id=v."channelId" ${join} WHERE ${where}`;
+	const count = await db.query('SELECT count(*)::int AS total ' + from, params);
+	const totalItems = count.rows[0].total;
+	const extra = mine
+		? ', (SELECT count(*)::int FROM comments cm WHERE cm."videoId"=v.id) AS "commentsCount"'
+		: '';
+	const { rows } = await db.query(
+		`SELECT ${listFields}${extra} ${from} ORDER BY ${order} DESC,v.id DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+		[...params, limit, offset],
+	);
+	const items = await Promise.all(
+		rows.map(async (row) => ({
+			...row,
+			previewUrl: await mediaUrl(row.previewUrl),
+			channelAvatar: await mediaUrl(row.channelAvatar),
+		})),
+	);
+	res.json({
+		items,
+		currentPage: page,
+		totalPages: Math.ceil(totalItems / limit),
+		totalItems,
 	});
 }
 
 class VideoController {
-	async getRecommendedVideos(req, res) {
-		const { page, limit } = req.query;
-
-		const parsedPage = parseInt(page, 10);
-		const parsedLimit = parseInt(limit, 10);
-
-		if (isNaN(parsedPage) || isNaN(parsedLimit) || parsedPage <= 0 || parsedLimit <= 0) {
-			return res.status(400).json({ error: 'Page and limit must be positive numbers' });
-		}
-
-		const offset = (parsedPage - 1) * parsedLimit;
-
-		const countResult = await db.query(
-			`SELECT COUNT(*) FROM videos WHERE visibility = 'public'`
-		);
-		const totalItems = parseInt(countResult.rows[0].count, 10);
-
-		const totalPages = Math.ceil(totalItems / parsedLimit);
-
-		if (parsedPage > totalPages) {
-			return res.json({
-				recommendedVideos: [],
-				currentPage: totalPages,
-				totalPages: totalPages,
-				totalItems: totalItems,
-			});
-		}
-
-		const recommendedVideosResult = await db.query(
-			`SELECT
-          v.*,
-          c.id AS "channelId",
-          c.name AS "channelName",
-          c."avatarUrl" AS "channelAvatar"
-       FROM
-          videos v
-       JOIN
-          channels c ON v."channelId" = c.id
-       WHERE
-          v.visibility = 'public'
-       LIMIT $1 OFFSET $2`,
-			[parsedLimit, offset]
-		);
-		const recommendedVideos = recommendedVideosResult.rows;
-
-		res.json({
-			recommendedVideos,
-			currentPage: parsedPage,
-			totalPages,
-			totalItems,
+	getRecommendedVideos(req, res) {
+		return listVideos(req, res);
+	}
+	getVideosByChannelId(req, res) {
+		return listVideos(req, res, { where: publicOnly + ' AND c.id=$1' });
+	}
+	getMyVideos(req, res) {
+		return listVideos(req, res, { where: 'c.id=$1', mine: true });
+	}
+	getSubscriptionVideos(req, res) {
+		return listVideos(req, res, {
+			join: 'JOIN subscriptions s ON s."subscribedToChannelId"=c.id',
+			where: publicOnly + ' AND s."subscriberChannelId"=$1',
+		});
+	}
+	getWatchLaterVideosByChannelId(req, res) {
+		return listVideos(req, res, {
+			join: 'JOIN "watchLater" w ON w."videoId"=v.id',
+			where: publicOnly + ' AND w."channelId"=$1',
+			order: 'w."createdAt"',
+		});
+	}
+	getHistoryVideosByChannelId(req, res) {
+		return listVideos(req, res, {
+			join: 'JOIN (SELECT "videoId",MAX("watchedAt") AS last_seen FROM "watchHistory" WHERE "channelId"=$1 GROUP BY "videoId") h ON h."videoId"=v.id',
+			order: 'h.last_seen',
+		});
+	}
+	getLikedVideosByChannelId(req, res) {
+		return listVideos(req, res, {
+			join: 'JOIN "videoReactions" r ON r."videoId"=v.id',
+			where: publicOnly + ` AND r."channelId"=$1 AND r."reactionType"='like'`,
+			order: 'r."createdAt"',
 		});
 	}
 
 	async getVideoById(req, res) {
-		const { videoId, channelId } = req.params;
-
-		if (!videoId || !channelId) {
-			return res.status(400).json({ error: 'Video ID and Channel ID are required' });
-		}
-
-		const videoResult = await db.query(
-			`
-      SELECT
-        v.*,
-        c.id AS "channelId",
-        c.name AS "channelName",
-        c."avatarUrl" AS "channelAvatarUrl",
-        (SELECT COUNT(*) FROM subscriptions WHERE "subscribedToChannelId" = c.id) AS "subscribersCount"
-      FROM videos v
-      JOIN channels c ON v."channelId" = c.id
-      WHERE v.id = $1
-      `,
-			[videoId]
+		const {
+			rows: [row],
+		} = await db.query(
+			`SELECT ${listFields},v."videoUrl",v."allowComments",
+ (SELECT count(*)::int FROM subscriptions WHERE "subscribedToChannelId"=c.id) AS "subscribersCount",
+ EXISTS(SELECT 1 FROM subscriptions WHERE "subscriberChannelId"=$2 AND "subscribedToChannelId"=c.id) AS "isSubscribed",
+ EXISTS(SELECT 1 FROM "watchLater" WHERE "channelId"=$2 AND "videoId"=v.id) AS "isSaved",
+ COALESCE(r."reactionType"='like',false) AS "isLiked",COALESCE(r."reactionType"='dislike',false) AS "isDisliked"
+ FROM videos v JOIN channels c ON c.id=v."channelId"
+ LEFT JOIN "videoReactions" r ON r."videoId"=v.id AND r."channelId"=$2
+ WHERE v.id=$1 AND (v.visibility='public' OR c."userId"=$3)`,
+			[id(req.params.videoId), req.session?.channelId, req.session?.userId],
 		);
-
-		const video = videoResult.rows[0];
-
-		if (!video) {
-			return res.status(404).json({ error: 'Video not found' });
-		}
-
-		let isLiked = false;
-		let isDisliked = false;
-		let isSaved = false;
-		let isSubscribed = false;
-
-		const reactionsResult = await db.query(
-			`
-      SELECT "reactionType" FROM "videoReactions"
-      WHERE "channelId" = $1 AND "videoId" = $2
-      `,
-			[channelId, videoId]
-		);
-
-		const reactions = reactionsResult.rows;
-
-		if (reactions.length > 0) {
-			isLiked = reactions.some(r => r.reactionType === 'like');
-			isDisliked = reactions.some(r => r.reactionType === 'dislike');
-		}
-
-		const savedResult = await db.query(
-			`
-      SELECT 1 FROM "watchLater"
-      WHERE "channelId" = $1 AND "videoId" = $2
-      `,
-			[channelId, videoId]
-		);
-		isSaved = savedResult.rows.length > 0;
-
-		const subscriptionsResult = await db.query(
-			`
-			SELECT 1 FROM "subscriptions"
-			WHERE "subscriberChannelId" = $1 AND "subscribedToChannelId" = $2
-			`,
-			[channelId, video.channelId]
-		);
-		isSubscribed = subscriptionsResult.rows.length > 0;
-
-		const response = {
+		if (!row) throw new ApiError(404, 'Video not found');
+		const {
+			channelId,
+			channelName,
+			channelAvatar,
+			subscribersCount,
+			isSubscribed,
+			...video
+		} = row;
+		res.json({
 			...video,
+			previewUrl: await mediaUrl(video.previewUrl),
+			videoUrl: await mediaUrl(video.videoUrl),
 			channel: {
-				id: video.channelId,
-				name: video.channelName,
-				avatarUrl: video.channelAvatarUrl,
-				subscribersCount: parseInt(video.subscribersCount, 10),
+				id: channelId,
+				name: channelName,
+				avatarUrl: await mediaUrl(channelAvatar),
+				subscribersCount,
 				isSubscribed,
 			},
-			isLiked,
-			isDisliked,
-			isSaved,
-		};
-
-		res.json(response);
-	}
-
-
-	async getVideosByChannelId(req, res) {
-		const { channelId } = req.params;
-		const { page, limit } = req.query;
-
-		const parsedPage = parseInt(page, 10);
-		const parsedLimit = parseInt(limit, 10);
-
-		if (isNaN(parsedPage) || isNaN(parsedLimit) || parsedPage <= 0 || parsedLimit <= 0) {
-			return res.status(400).json({ error: 'Page and limit must be positive numbers' });
-		}
-
-		if (!channelId) {
-			return res.status(400).json({ error: 'Channel ID is required' });
-		}
-
-		const offset = (parsedPage - 1) * parsedLimit;
-
-		const countResult = await db.query(
-			'SELECT COUNT(*) FROM videos WHERE "channelId" = $1',
-			[channelId]
-		);
-
-		const totalItems = parseInt(countResult.rows[0].count, 10);
-		const totalPages = Math.ceil(totalItems / parsedLimit);
-
-		if (totalItems === 0 || (parsedPage > totalPages && totalPages > 0)) {
-			return res.json({
-				channelVideos: [],
-				currentPage: totalItems === 0 ? 1 : totalPages,
-				totalPages: totalItems === 0 ? 0 : totalPages,
-				totalItems: totalItems,
-			});
-		}
-
-		const channelVideosResult = await db.query(
-			`SELECT
-				v.id,
-				v.title,
-				v.description,
-				v."previewUrl",
-				v.duration,
-				v.views,
-				v.visibility,
-				v."createdAt",
-				COUNT(c.id) as "commentsCount"
-			FROM videos v
-			LEFT JOIN comments c ON v.id = c."videoId"
-			WHERE v."channelId" = $1
-			GROUP BY v.id, v.title, v.description, v."previewUrl", v.duration, v.views, v."createdAt"
-			ORDER BY v."createdAt" DESC 
-			LIMIT $2 OFFSET $3`,
-			[channelId, parsedLimit, offset]
-		);
-
-		const channelVideos = channelVideosResult.rows;
-
-		res.json({
-			channelVideos,
-			currentPage: parsedPage,
-			totalPages,
-			totalItems,
 		});
 	}
-
-	async getWatchLaterVideosByChannelId(req, res) {
-		const { channelId } = req.params;
-		const { page, limit } = req.query;
-
-		const parsedPage = parseInt(page, 10);
-		const parsedLimit = parseInt(limit, 10);
-
-		if (isNaN(parsedPage) || isNaN(parsedLimit) || parsedPage <= 0 || parsedLimit <= 0) {
-			return res.status(400).json({ error: 'Page and limit must be positive numbers' });
-		}
-
-		if (!channelId) {
-			return res.status(400).json({ error: 'Channel ID is required' });
-		}
-
-		const offset = (parsedPage - 1) * parsedLimit;
-
-		const countResult = await db.query(
-			`SELECT COUNT(*) FROM "watchLater" WHERE "channelId" = $1`,
-			[channelId]
-		);
-
-		const totalItems = parseInt(countResult.rows[0].count, 10);
-		const totalPages = Math.ceil(totalItems / parsedLimit);
-
-		if (totalItems === 0 || (parsedPage > totalPages && totalPages > 0)) {
-			return res.json({
-				savedVideos: [],
-				currentPage: totalItems === 0 ? 1 : totalPages,
-				totalPages: totalItems === 0 ? 0 : totalPages,
-				totalItems: totalItems,
-			});
-		}
-
-		const savedVideosResult = await db.query(
-			`SELECT
-					v.id,
-	        v.title,
-	        v.description,
-	        v."previewUrl",
-	        v.duration,
-	        v."views",
-	        v."createdAt",
-	        v.visibility,
-	        c.id AS "channelId",
-	        c.name AS "channelName",
-	        c."avatarUrl" AS "channelAvatar"
-	    FROM
-	        "watchLater" wl
-	    JOIN
-	        videos v ON wl."videoId" = v.id
-	    JOIN
-	        channels c ON v."channelId" = c.id
-	    WHERE
-	        wl."channelId" = $1
-	    ORDER BY
-	        wl."createdAt" DESC   
-								LIMIT $2 OFFSET $3`,
-			[channelId, parsedLimit, offset]
-		);
-		const savedVideos = savedVideosResult.rows;
-
-		res.json({
-			savedVideos,
-			currentPage: parsedPage,
-			totalPages,
-			totalItems,
-		});
-	}
-
-	async getHistoryVideosByChannelId(req, res) {
-		const { channelId } = req.params;
-		const { page, limit } = req.query;
-
-		const parsedPage = parseInt(page, 10);
-		const parsedLimit = parseInt(limit, 10);
-
-		if (isNaN(parsedPage) || isNaN(parsedLimit) || parsedPage <= 0 || parsedLimit <= 0) {
-			return res.status(400).json({ error: 'Page and limit must be positive numbers' });
-		}
-
-		if (!channelId) {
-			return res.status(400).json({ error: 'Channel ID is required' });
-		}
-
-		const offset = (parsedPage - 1) * parsedLimit;
-
-		const countResult = await db.query(
-			'SELECT COUNT(*) FROM "watchHistory" WHERE "channelId" = $1',
-			[channelId]
-		);
-
-		const totalItems = parseInt(countResult.rows[0].count, 10);
-		const totalPages = Math.ceil(totalItems / parsedLimit);
-
-		if (totalItems === 0 || (parsedPage > totalPages && totalPages > 0)) {
-			return res.json({
-				historyVideos: [],
-				currentPage: totalItems === 0 ? 1 : totalPages,
-				totalPages: totalItems === 0 ? 0 : totalPages,
-				totalItems: totalItems,
-			});
-		}
-
-		const historyVideosResult = await db.query(
-			`SELECT
-        v.id,
-        v.title,
-        v.description,
-        v."previewUrl",
-        v.duration,
-        v.views,
-        v.visibility,
-        c.id AS "channelId",
-        c.name AS "channelName",
-        c."avatarUrl" AS "channelAvatar",
-        wh."watchedAt"
-			FROM
-				"watchHistory" wh
-			JOIN
-				videos v ON wh."videoId" = v.id
-			JOIN
-				channels c ON v."channelId" = c.id
-			WHERE
-				wh."channelId" = $1
-			ORDER BY
-				wh."watchedAt" DESC 
-			LIMIT $2 OFFSET $3`,
-			[channelId, parsedLimit, offset]
-		);
-		const historyVideos = historyVideosResult.rows;
-
-		res.json({
-			historyVideos,
-			currentPage: parsedPage,
-			totalPages,
-			totalItems,
-		});
-	}
-
-	async getSubscriptionVideos(req, res) {
-		const { channelId } = req.params;
-		const { page, limit } = req.query;
-
-		const parsedPage = parseInt(page, 10);
-		const parsedLimit = parseInt(limit, 10);
-
-		if (isNaN(parsedPage) || isNaN(parsedLimit) || parsedPage <= 0 || parsedLimit <= 0) {
-			return res.status(400).json({ error: 'Page and limit must be positive numbers' });
-		}
-
-		if (!channelId) {
-			return res.status(400).json({ error: 'Channel ID is required' });
-		}
-
-		const offset = (parsedPage - 1) * parsedLimit;
-
-		const countResult = await db.query(
-			`SELECT COUNT(*) 
-         FROM videos v
-         JOIN subscriptions s ON v."channelId" = s."subscribedToChannelId"
-         WHERE s."subscriberChannelId" = $1`,
-			[channelId]
-		);
-
-		const totalItems = parseInt(countResult.rows[0].count, 10);
-		const totalPages = Math.ceil(totalItems / parsedLimit);
-
-		if (totalItems === 0 || (parsedPage > totalPages && totalPages > 0)) {
-			return res.json({
-				subscriptionVideos: [],
-				currentPage: totalItems === 0 ? 1 : totalPages,
-				totalPages: totalItems === 0 ? 0 : totalPages,
-				totalItems: totalItems,
-			});
-		}
-
-		const subscriptionVideosResult = await db.query(
-			`SELECT
-        v.id,
-        v.title,
-        v.description,
-        v."previewUrl",
-        v.duration,
-        v.views,
-        v.visibility,
-        c.id AS "channelId",
-        c.name AS "channelName",
-        c."avatarUrl" AS "channelAvatar",
-        v."createdAt" AS "publishedAt"
-      FROM
-        videos v
-    	JOIN
-        subscriptions s ON v."channelId" = s."subscribedToChannelId"
-      JOIN
-        channels c ON v."channelId" = c.id
-      WHERE
-        s."subscriberChannelId" = $1
-      ORDER BY
-        v."createdAt" DESC 
-      LIMIT $2 OFFSET $3`,
-			[channelId, parsedLimit, offset]
-		);
-
-		const subscriptionVideos = subscriptionVideosResult.rows;
-
-		res.json({
-			subscriptionVideos,
-			currentPage: parsedPage,
-			totalPages,
-			totalItems,
-		});
-	}
-
-	async getLikedVideosByChannelId(req, res) {
-		const { channelId } = req.params;
-		const { page, limit } = req.query;
-
-		const parsedPage = parseInt(page, 10);
-		const parsedLimit = parseInt(limit, 10);
-
-		if (isNaN(parsedPage) || isNaN(parsedLimit) || parsedPage <= 0 || parsedLimit <= 0) {
-			return res.status(400).json({ error: 'Page and limit must be positive numbers' });
-		}
-
-		if (!channelId) {
-			return res.status(400).json({ error: 'Channel ID is required' });
-		}
-
-		const offset = (parsedPage - 1) * parsedLimit;
-
-		const countResult = await db.query(
-			`SELECT COUNT(*) FROM "videoReactions" WHERE "channelId" = $1 AND "reactionType" = 'like'`,
-			[channelId]
-		);
-
-		const totalItems = parseInt(countResult.rows[0].count, 10);
-		const totalPages = Math.ceil(totalItems / parsedLimit);
-
-		if (totalItems === 0 || (parsedPage > totalPages && totalPages > 0)) {
-			return res.json({
-				likedVideos: [],
-				currentPage: totalItems === 0 ? 1 : totalPages,
-				totalPages: totalItems === 0 ? 0 : totalPages,
-				totalItems: totalItems,
-			});
-		}
-
-		const likedVideosResult = await db.query(
-			`SELECT
-     v.id,
-         v.title,
-         v.description,
-         v."previewUrl",
-         v.duration,
-         v."views",
-         v."createdAt",
-         v.visibility,
-         c.id AS "channelId",
-         c.name AS "channelName",
-         c."avatarUrl" AS "channelAvatar"
-     FROM
-         "videoReactions" vr
-     JOIN
-         videos v ON vr."videoId" = v.id
-     JOIN
-         channels c ON v."channelId" = c.id
-     WHERE
-         vr."channelId" = $1 AND vr."reactionType" = 'like'
-     ORDER BY
-         vr."createdAt" DESC
-        LIMIT $2 OFFSET $3`,
-			[channelId, parsedLimit, offset]
-		);
-		const likedVideos = likedVideosResult.rows;
-
-		res.json({
-			likedVideos,
-			currentPage: parsedPage,
-			totalPages,
-			totalItems,
-		});
-	}
-
 	async likeVideo(req, res) {
 		const { channelId, videoId } = req.params;
 
-		if (!channelId || !videoId) {
-			return res.status(400).json({ error: 'Channel ID and video ID are required' });
-		}
-
-		validateAuthToken(req);
-		await validateChannelId(req, channelId);
-
-		const reactionResult = await db.query(
+		await db.query(
 			`INSERT INTO "videoReactions" ("channelId", "videoId", "reactionType")
 				VALUES ($1, $2, 'like')
-				ON CONFLICT ("channelId", "videoId") DO UPDATE SET "reactionType" = 'like'
-			RETURNING *`,
-			[channelId, videoId]
+				ON CONFLICT ("channelId", "videoId") DO UPDATE SET "reactionType" = 'like', "createdAt"=NOW()
+			`,
+			[channelId, videoId],
 		);
-		const reaction = reactionResult.rows[0];
 
-		res.json(reaction);
+		res.status(204).end();
 	}
 
 	async unlikeVideo(req, res) {
 		const { channelId, videoId } = req.params;
 
-		if (!channelId || !videoId) {
-			return res.status(400).json({ error: 'Channel ID and video ID are required' });
-		}
-
-		validateAuthToken(req);
-		await validateChannelId(req, channelId);
-
-		const reactionResult = await db.query(
+		await db.query(
 			`DELETE FROM "videoReactions" 
-				WHERE "channelId" = $1 AND "videoId" = $2
-			RETURNING *`,
-			[channelId, videoId]
+				WHERE "channelId" = $1 AND "videoId" = $2 AND "reactionType"='like'
+			`,
+			[channelId, videoId],
 		);
 
-		res.json({ message: 'Video unliked successfully' });
+		res.status(204).end();
 	}
 
 	async dislikeVideo(req, res) {
 		const { channelId, videoId } = req.params;
 
-		if (!channelId || !videoId) {
-			return res.status(400).json({ error: 'Channel ID and video ID are required' });
-		}
-
-		validateAuthToken(req);
-		await validateChannelId(req, channelId);
-
-		const reactionResult = await db.query(
+		await db.query(
 			`INSERT INTO "videoReactions" ("channelId", "videoId", "reactionType")
 				VALUES ($1, $2, 'dislike')
-				ON CONFLICT ("channelId", "videoId") DO UPDATE SET "reactionType" = 'dislike'
-			RETURNING *`,
-			[channelId, videoId]
+				ON CONFLICT ("channelId", "videoId") DO UPDATE SET "reactionType" = 'dislike', "createdAt"=NOW()
+			`,
+			[channelId, videoId],
 		);
-		const reaction = reactionResult.rows[0];
 
-		res.json(reaction);
+		res.status(204).end();
 	}
 
 	async undislikeVideo(req, res) {
 		const { channelId, videoId } = req.params;
 
-		if (!channelId || !videoId) {
-			return res.status(400).json({ error: 'Channel ID and video ID are required' });
-		}
-
-		validateAuthToken(req);
-		await validateChannelId(req, channelId);
-
-		const reactionResult = await db.query(
+		await db.query(
 			`DELETE FROM "videoReactions" 
-				WHERE "channelId" = $1 AND "videoId" = $2
-			RETURNING *`,
-			[channelId, videoId]
+				WHERE "channelId" = $1 AND "videoId" = $2 AND "reactionType"='dislike'
+			`,
+			[channelId, videoId],
 		);
 
-		res.json({ message: 'Video undisliked successfully' });
+		res.status(204).end();
 	}
 
 	async addToWatchLater(req, res) {
 		const { channelId, videoId } = req.params;
 
-		if (!channelId || !videoId) {
-			return res.status(400).json({ error: 'Channel ID and video ID are required' });
-		}
-
-		validateAuthToken(req);
-		await validateChannelId(req, channelId);
-
-		const watchLaterVideoResult = await db.query(
+		await db.query(
 			`INSERT INTO "watchLater" ("channelId", "videoId")
 				VALUES ($1, $2)
 				ON CONFLICT ("channelId", "videoId") DO NOTHING
-			RETURNING *`,
-			[channelId, videoId]
+			`,
+			[channelId, videoId],
 		);
-		const watchLaterVideo = watchLaterVideoResult.rows[0];
 
-		res.json(watchLaterVideo);
+		res.status(204).end();
 	}
 
 	async deleteFromWatchLater(req, res) {
 		const { channelId, videoId } = req.params;
 
-		if (!channelId || !videoId) {
-			return res.status(400).json({ error: 'Channel ID and video ID are required' });
-		}
-
-		validateAuthToken(req);
-		await validateChannelId(req, channelId);
-
-		const watchLaterVideoResult = await db.query(
+		await db.query(
 			`DELETE FROM "watchLater" 
 				WHERE "channelId" = $1 AND "videoId" = $2
-			RETURNING *`,
-			[channelId, videoId]
+			`,
+			[channelId, videoId],
 		);
 
-		res.json({ message: 'Video removed from watch later successfully' });
+		res.status(204).end();
 	}
 
 	async addVideoToHistory(req, res) {
-		const { channelId, videoId } = req.params;
-
-		if (!channelId || !videoId) {
-			return res.status(400).json({ error: 'Channel ID and video ID are required' });
-		}
-
-		validateAuthToken(req);
-		await validateChannelId(req, channelId);
-
-		const isVideoInHistory = await db.query(
-			`SELECT * FROM "watchHistory" WHERE "channelId" = $1 AND "videoId" = $2`,
-			[channelId, videoId]
+		await db.query(
+			`WITH event AS (INSERT INTO "watchHistory" ("channelId","videoId") VALUES ($1,$2) RETURNING "videoId")
+ UPDATE videos SET views=views+1 FROM event WHERE videos.id=event."videoId"`,
+			[id(req.params.channelId), id(req.params.videoId)],
 		);
-		if (isVideoInHistory.rows.length > 0) {
-			return res.status(400).json({ error: 'Video already in history' });
-		}
-
-		const historyVideoResult = await db.query(
-			`INSERT INTO "watchHistory" ("channelId", "videoId")
-				VALUES ($1, $2)
-			RETURNING *`,
-			[channelId, videoId]
-		);
-		const historyVideo = historyVideoResult.rows[0];
-
-		res.json(historyVideo);
+		res.status(204).end();
 	}
-
 	async deleteVideoFromHistory(req, res) {
-		const { channelId, videoId } = req.params;
-
-		if (!channelId || !videoId) {
-			return res.status(400).json({ error: 'Channel ID and video ID are required' });
-		}
-
-		const historyVideoResult = await db.query(
-			`DELETE FROM "watchHistory" 
-				WHERE "channelId" = $1 AND "videoId" = $2
-			RETURNING *`,
-			[channelId, videoId]
+		await db.query(
+			'DELETE FROM "watchHistory" WHERE "channelId"=$1 AND "videoId"=$2',
+			[id(req.params.channelId), id(req.params.videoId)],
 		);
-		const historyVideo = historyVideoResult.rows[0];
-
-		res.json(historyVideo);
+		res.status(204).end();
 	}
-
 	async toggleVisibility(req, res) {
-		const { channelId, videoId } = req.params;
-
-		if (!videoId) {
-			return res.status(400).json({ error: 'Video ID is required' });
-		}
-		if (!channelId) {
-			return res.status(400).json({ error: 'Channel ID is required' });
-		}
-
-		const result = await db.query(
-			`
-        UPDATE videos 
-        SET visibility = CASE 
-          WHEN visibility = 'public' THEN 'private' 
-          ELSE 'public' 
-        END
-        WHERE id = $1 
-          AND "channelId" = $2 
-        RETURNING *
-      `,
-			[videoId, channelId]
+		const { visibility } = req.body;
+		if (!['public', 'private'].includes(visibility))
+			throw new ApiError(400, 'Invalid visibility');
+		const { rowCount } = await db.query(
+			'UPDATE videos SET visibility=$3 WHERE id=$1 AND "channelId"=$2',
+			[id(req.params.videoId), id(req.params.channelId), visibility],
 		);
-
-		const updatedVideo = result.rows[0];
-
-		if (!updatedVideo) {
-			return res.status(404).json({
-				error: 'Video not found or does not belong to the specified channel'
-			});
-		}
-
-		res.json(updatedVideo);
+		if (!rowCount) throw new ApiError(404, 'Video not found');
+		res.status(204).end();
 	}
-
 	async uploadVideo(req, res) {
-		const { channelId } = req.params;
+		const channelId = id(req.params.channelId);
 		const { title, description } = req.body;
-		const videoFile = req.files?.videoFile?.[0];
-		const previewFile = req.files?.previewFile?.[0];
-
-		if (!channelId) {
-			return res.status(400).json({ error: 'Channel ID is required' });
-		}
-
-		if (!videoFile) {
-			return res.status(400).json({ error: 'Video file is required' });
-		}
-
-		if (!previewFile) {
-			return res.status(400).json({ error: 'Preview file is required' });
-		}
-
-		if (!title) {
-			return res.status(400).json({ error: 'Title is required' });
-		}
-
-		if (!description) {
-			return res.status(400).json({ error: 'Description is required' });
-		}
-
-		const tempDir = join(__dirname, '..', 'temp');
-		if (!fs.existsSync(tempDir)) {
-			fs.mkdirSync(tempDir, { recursive: true });
-		}
-
-		const tempVideoPath = join(tempDir, `${uuidv4()}-${videoFile.originalname}`);
-
-		try {
-			fs.writeFileSync(tempVideoPath, videoFile.buffer);
-		} catch (writeErr) {
-			console.error('Error writing temp file:', writeErr);
-			return res.status(500).json({ error: 'Failed to write temporary file' });
-		}
-
-		let duration;
-		try {
-			duration = await getVideoDuration(tempVideoPath);
-		} catch (err) {
-			console.error('Error getting video duration:', err);
-
-			if (fs.existsSync(tempVideoPath)) {
-				fs.unlinkSync(tempVideoPath);
-			}
-			return res.status(500).json({ error: 'Failed to process video file' });
-		} finally {
-			if (fs.existsSync(tempVideoPath)) {
-				fs.unlinkSync(tempVideoPath);
-			}
-		}
-
-		const videoKey = `videos/${channelId}/${uuidv4()}-${videoFile.originalname}`;
-		const previewKey = `previews/${channelId}/${uuidv4()}-${previewFile.originalname}`;
-
-		const videoUploadParams = {
-			Bucket: env('S3_BUCKET_NAME'),
-			Key: videoKey,
-			Body: videoFile.buffer,
-			ContentType: videoFile.mimetype,
-		};
-		const videoUploadResult = await s3.upload(videoUploadParams).promise();
-		const videoUrl = videoUploadResult.Location;
-
-		const previewUploadParams = {
-			Bucket: env('S3_BUCKET_NAME'),
-			Key: previewKey,
-			Body: previewFile.buffer,
-			ContentType: previewFile.mimetype,
-		};
-		const previewUploadResult = await s3.upload(previewUploadParams).promise();
-		const previewUrl = previewUploadResult.Location;
-
-		const videoResult = await db.query(
-			`INSERT INTO videos (title, description, "videoUrl", "previewUrl", "channelId", "duration", "createdAt")
-     VALUES ($1, $2, $3, $4, $5, $6, NOW())
-     RETURNING *`,
-			[title, description, videoUrl, previewUrl, channelId, duration]
+		if (
+			typeof title !== 'string' ||
+			!title.trim() ||
+			title.length > 100 ||
+			typeof description !== 'string' ||
+			!description.trim() ||
+			description.length > 1000
+		)
+			throw new ApiError(400, 'Invalid video details');
+		const file = req.files.videoFile[0];
+		const duration = await videoDuration(file);
+		const video = await storeMedia(
+			[
+				['videos/' + channelId, file],
+				['previews/' + channelId, req.files.previewFile[0]],
+			],
+			async (videoKey, previewKey) => {
+				const {
+					rows: [created],
+				} = await db.query(
+					'INSERT INTO videos (title, description,"videoUrl","previewUrl","channelId",duration) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id',
+					[
+						title.trim(),
+						description,
+						videoKey,
+						previewKey,
+						channelId,
+						duration,
+					],
+				);
+				if (!created?.id) throw new ApiError(500, 'Failed to create video');
+				return created;
+			},
 		);
-
-		const video = videoResult.rows[0];
-
+		console.log('video: ', video);
 		res.status(201).json(video);
 	}
-
 	async getVideoStats(req, res) {
 		const { videoId } = req.params;
 		const { startDate, endDate, metricType } = req.query;
@@ -813,105 +268,58 @@ class VideoController {
 		}
 
 		if (!metricType || !['like', 'dislike', 'view'].includes(metricType)) {
-			return res.status(400).json({ error: 'Invalid or missing "type". Must be one of: like, dislike, view' });
+			return res.status(400).json({
+				error: 'Invalid or missing "type". Must be one of: like, dislike, view',
+			});
 		}
 
-		let start = startDate ? new Date(startDate) : null;
-		let end = endDate ? new Date(endDate) : null;
-
-		if (start && isNaN(start.getTime())) {
-			return res.status(400).json({ error: 'Invalid startDate format' });
+		const { granularity } = req.query;
+		if (granularity !== undefined && !['hour', 'day'].includes(granularity))
+			throw new ApiError(400, 'Invalid granularity');
+		const hourly = granularity === 'hour';
+		const start = new Date(startDate ?? '2000-01-01');
+		const end = new Date(endDate ?? Date.now());
+		if (!Number.isFinite(+start) || !Number.isFinite(+end))
+			throw new ApiError(400, 'Invalid date range');
+		// Older clients send inclusive dates. Explicit ranges use [start, end).
+		if (granularity === undefined) {
+			start.setUTCHours(0, 0, 0, 0);
+			end.setUTCHours(24, 0, 0, 0);
 		}
-		if (end && isNaN(end.getTime())) {
-			return res.status(400).json({ error: 'Invalid endDate format' });
-		}
+		const step = hourly ? 3600000 : 86400000;
+		const count = Math.ceil((end - start) / step);
+		if (count <= 0 || count > (hourly ? 24 * 31 : 36600))
+			throw new ApiError(400, 'Invalid date range');
 
-		if (!start) start = new Date('2000-01-01');
-		if (!end) end = new Date();
-
-		const endInclusive = new Date(end);
-		endInclusive.setDate(endInclusive.getDate() + 1);
-
-		let query, params;
-
-		if (metricType === 'view') {
-			query = `
-      WITH date_series AS (
-        SELECT generate_series(
-          $2::date,
-          $3::date - interval '1 day',
-          '1 day'::interval
-        )::date AS day
-      )
-      SELECT
-        ds.day,
-        COALESCE(COUNT(wh."videoId"), 0) AS value
-      FROM date_series ds
-      LEFT JOIN "watchHistory" wh
-        ON wh."videoId" = $1
-        AND wh."watchedAt" >= $2::timestamp
-        AND wh."watchedAt" < $3::timestamp
-        AND DATE(wh."watchedAt") = ds.day
-      GROUP BY ds.day
-      ORDER BY ds.day ASC;
-    `;
-			params = [videoId, start, endInclusive];
-		} else {
-			query = `
-      WITH date_series AS (
-        SELECT generate_series(
-          $2::date,
-          $3::date - interval '1 day',
-          '1 day'::interval
-        )::date AS day
-      )
-      SELECT
-        ds.day,
-        COALESCE(COUNT(vr."videoId"), 0) AS value
-      FROM date_series ds
-      LEFT JOIN "videoReactions" vr
-        ON vr."videoId" = $1
-        AND vr."reactionType" = $4
-        AND vr."createdAt" >= $2::timestamp
-        AND vr."createdAt" < $3::timestamp
-        AND DATE(vr."createdAt") = ds.day
-      GROUP BY ds.day
-      ORDER BY ds.day ASC;
-    `;
-			params = [videoId, start, endInclusive, metricType];
-		}
-
-		const result = await db.query(query, params);
-
-		const stats = result.rows.map(row => ({
-			timestamp: row.day.toISOString().split('T')[0],
-			value: parseInt(row.value, 10),
-		}));
-
-		res.json(stats);
+		const views = metricType === 'view';
+		const table = views ? '"watchHistory"' : '"videoReactions"';
+		const time = views ? '"watchedAt"' : '"createdAt"';
+		const { rows } = await db.query(
+			`WITH totals AS (
+      SELECT floor(extract(epoch FROM (${time} - $2::timestamptz)) * 1000 / $4::numeric)::int AS bucket,
+             count(*)::int AS value
+      FROM ${table}
+      WHERE "videoId"=$1 AND ${time} >= $2 AND ${time} < $3::timestamptz
+      ${views ? '' : 'AND "reactionType"=$6'}
+      GROUP BY 1
+    )
+    SELECT bucket, COALESCE(value,0) AS value
+    FROM generate_series(0,$5::int-1) AS series(bucket)
+    LEFT JOIN totals USING(bucket)
+    ORDER BY bucket`,
+			[videoId, start, end, step, count, ...(views ? [] : [metricType])],
+		);
+		res.json(
+			rows.map(({ bucket, value }) => {
+				const date = new Date(start.getTime() + bucket * step).toISOString();
+				return { timestamp: hourly ? date : date.slice(0, 10), value };
+			}),
+		);
 	}
 
 	async deleteVideo(req, res) {
-		const { videoId } = req.params;
-
-		if (!videoId) {
-			return res.status(400).json({ error: 'Channel ID and video ID are required' });
-		}
-
-		const videoResult = await db.query(
-			`DELETE FROM videos 
-				WHERE id = $1
-			RETURNING *`,
-			[videoId]
-		);
-		const video = videoResult.rows[0];
-
-		if (!video) {
-			return res.status(404).json({ error: 'Video not found' });
-		}
-
-		res.json(video);
+		await db.query('DELETE FROM videos WHERE id=$1', [id(req.params.videoId)]);
+		res.status(204).end();
 	}
 }
-
 export default new VideoController();

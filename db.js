@@ -1,29 +1,18 @@
-import { config as dotenvConfig } from 'dotenv-esm';
-import fs from "fs";
-import pg from "pg";
+import { readFile } from 'node:fs/promises';
+import pg from 'pg';
 import { env } from './utils/utils.js';
 
-dotenvConfig();
-
-const { Pool } = pg;
-
-const pool = new Pool({
-	user: env("DB_USER"),
-	password: env("DB_PASSWORD"),
-	host: env("DB_HOST"),
-	port: env("DB_PORT"),
-	database: env("DATABASE"),
+export const db = new pg.Pool({
+	user: env('DB_USER'),
+	password: env('DB_PASSWORD'),
+	host: env('DB_HOST'),
+	port: Number(env('DB_PORT')),
+	database: env('DATABASE'),
 });
-
-async function initializeDatabase() {
-	try {
-		const sql = fs.readFileSync("database.sql", "utf-8");
-		console.log("Attempting to execute database.sql...");
-		await pool.query(sql);
-	} catch (error) {
-		console.error("ERROR: Failed to initialize database:", error);
-		process.exit(1);
-	}
+export async function initializeDatabase() {
+	const sql = await readFile(
+		new URL('./database.sql', import.meta.url),
+		'utf8',
+	);
+	await db.query(sql);
 }
-
-export { pool as db, initializeDatabase };

@@ -1,157 +1,81 @@
-import { v4 as uuidv4 } from 'uuid';
-import { s3 } from '../config/s3.js';
 import { db } from '../db.js';
-import { env, validateAuthToken, validateChannelId } from '../utils/utils.js';
+import { ApiError, id } from '../utils/utils.js';
+import { mediaUrl, storeMedia } from '../utils/uploads.js';
+import { activeChannel, setSession } from '../utils/session.js';
+
+async function present(channel) {
+	return {
+		...channel,
+		avatarUrl: await mediaUrl(channel.avatarUrl),
+		bannerUrl: await mediaUrl(channel.bannerUrl),
+	};
+}
+const fields = `c.id,c.name,c.description,c."avatarUrl",c."bannerUrl",c."createdAt",
+ (SELECT count(*)::int FROM subscriptions WHERE "subscribedToChannelId"=c.id) AS "subscribersCount"`;
 
 class ChannelController {
 	async getChannelById(req, res) {
-		const { requesterChannelId, requestedChannelId } = req.params;
-
-		if (!requestedChannelId || !requesterChannelId || isNaN(requesterChannelId)) {
-			return res.status(400).json({ error: 'Missing required fields' });
-		}
-
-		const channelResult = await db.query(
-			`SELECT
-        c.*,
-        (SELECT COUNT(*) FROM subscriptions WHERE "subscribedToChannelId" = c.id) AS "subscribersCount",
-        (SELECT COUNT(*) FROM videos WHERE "channelId" = c.id) AS "videosCount",
-        (SELECT EXISTS (
-        SELECT 1 FROM subscriptions
-          WHERE "subscriberChannelId" = $2
-            AND "subscribedToChannelId" = c.id
-            )) AS "isSubscribed"
-          FROM
-            channels c
-        WHERE
-        	c.id = $1
-      `,
-			[requestedChannelId, requesterChannelId]
+		const {
+			rows: [channel],
+		} = await db.query(
+			`SELECT ${fields},
+ (SELECT count(*)::int FROM videos WHERE "channelId"=c.id AND visibility='public') AS "videosCount",
+ EXISTS(SELECT 1 FROM subscriptions WHERE "subscriberChannelId"=$2 AND "subscribedToChannelId"=c.id) AS "isSubscribed"
+ FROM channels c WHERE c.id=$1`,
+			[id(req.params.channelId), req.session?.channelId],
 		);
-
-		const channel = channelResult.rows[0];
-
-		if (!channel) {
-			return res.status(404).json({ error: 'Channel not found' });
-		}
-
-		res.json(channel);
+		if (!channel) throw new ApiError(404, 'Channel not found');
+		res.json(await present(channel));
 	}
-
 	async getChannelsByUserId(req, res) {
-		const { userId } = req.params;
-
-		if (!userId || isNaN(userId)) {
-			return res.status(400).json({ error: 'Missing required fields' });
-		}
-
-		const channelsResult = await db.query(
-			`SELECT
-				c.*,
-				(SELECT COUNT(*) FROM subscriptions WHERE "subscribedToChannelId" = c.id) AS "subscribersCount",
-				(SELECT COUNT(*) FROM videos WHERE "channelId" = c.id) AS "videosCount"
-			FROM
-				channels c
-			WHERE
-				c."userId" = $1
-			ORDER BY
-				c."createdAt" DESC`,
-			[userId]
+		const { rows } = await db.query(
+			`SELECT ${fields},
+ (SELECT count(*)::int FROM videos WHERE "channelId"=c.id) AS "videosCount"
+ FROM channels c WHERE c."userId"=$1 ORDER BY c.id DESC`,
+			[req.session.userId],
 		);
-
-		const channels = channelsResult.rows;
-
-		res.json(channels);
+		res.json(await Promise.all(rows.map(present)));
 	}
-
 	async createChannel(req, res) {
-		const { userId, name, description } = req.body;
-		const avatarFile = req.files?.avatarFile?.[0];
-		const bannerFile = req.files?.bannerFile?.[0];
-
-		if (!userId || !name || !description || !avatarFile || !bannerFile) {
-			return res.status(400).json({ error: 'Missing required fields' });
-		}
-
-		const avatarKey = `avatars/${userId}/${uuidv4()}-${avatarFile.originalname}`;
-		const bannerKey = `banners/${userId}/${uuidv4()}-${bannerFile.originalname}`;
-
-		const avatarUploadParams = {
-			Bucket: env('S3_BUCKET_NAME'),
-			Key: avatarKey,
-			Body: avatarFile.buffer,
-			ContentType: avatarFile.mimetype
-		};
-		const bannerUploadParams = {
-			Bucket: env('S3_BUCKET_NAME'),
-			Key: bannerKey,
-			Body: bannerFile.buffer,
-			ContentType: bannerFile.mimetype
-		};
-
-		const [avatarUploadResult, bannerUploadResult] = await Promise.all([
-			s3.upload(avatarUploadParams).promise(),
-			s3.upload(bannerUploadParams).promise()
-		]);
-
-		const avatarUrl = avatarUploadResult.Location;
-		const bannerUrl = bannerUploadResult.Location;
-
-		const channelResult = await db.query(
-			`INSERT INTO channels 
-				("userId", name, description, "avatarUrl", "bannerUrl") 
-				VALUES ($1, $2, $3, $4, $5) 
-			RETURNING *`,
-			[userId, name, description, avatarUrl, bannerUrl]
+		const { userId } = req.session;
+		const { name, description } = req.body;
+		if (
+			typeof name !== 'string' ||
+			!name.trim() ||
+			name.length > 100 ||
+			typeof description !== 'string' ||
+			!description.trim() ||
+			description.length > 1000
+		)
+			throw new ApiError(400, 'Invalid channel details');
+		const result = await storeMedia(
+			[
+				['avatars/' + userId, req.files.avatarFile[0]],
+				['banners/' + userId, req.files.bannerFile[0]],
+			],
+			(avatar, banner) =>
+				db.query(
+					'INSERT INTO channels ("userId",name,description,"avatarUrl","bannerUrl") VALUES ($1,$2,$3,$4,$5) RETURNING id',
+					[userId, name.trim(), description, avatar, banner],
+				),
 		);
-
-		const newChannel = channelResult.rows[0];
-
-		res.status(201).json(newChannel);
+		const channel = result.rows[0];
+		setSession(res, req.session, channel.id);
+		res.status(201).json(channel);
 	}
-
 	async selectChannel(req, res) {
-		const { channelId } = req.params;
-
-		if (!channelId) {
-			return res.status(400).json({ error: 'Missing required channelId' });
-		}
-
-		const parsedChannelId = Number(channelId);
-		if (!Number.isInteger(parsedChannelId) || parsedChannelId <= 0) {
-			return res.status(400).json({ error: 'channelId must be a positive integer' });
-		}
-
-		validateAuthToken(req);
-		await validateChannelId(req, parsedChannelId);
-
-		const channelResult = await db.query(
-			'SELECT * FROM channels WHERE id = $1',
-			[parsedChannelId]
-		);
-
-		res.json(channelResult.rows[0]);
+		const channelId = id(req.params.channelId);
+		setSession(res, req.session, channelId);
+		res.json({ id: channelId });
 	}
-
 	async deleteChannel(req, res) {
-		const { channelId } = req.params;
-
-		if (!channelId || isNaN(channelId)) {
-			return res.status(400).json({ error: 'Missing required fields' });
-		}
-
-		validateAuthToken(req);
-		await validateChannelId(req, channelId);
-
-		const channelResult = await db.query(
-			`DELETE FROM channels WHERE id = $1 RETURNING *`,
-			[channelId]
-		);
-
-		const deletedChannel = channelResult.rows[0];
-
-		res.json(deletedChannel);
+		const { userId, channelId } = req.session;
+		await db.query('DELETE FROM channels WHERE id=$1 AND "userId"=$2', [
+			id(req.params.channelId),
+			userId,
+		]);
+		setSession(res, req.session, await activeChannel(userId, channelId));
+		res.status(204).end();
 	}
 }
-
 export default new ChannelController();
