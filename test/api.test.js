@@ -210,16 +210,49 @@ test('Guest can read public content. Private content and mutations require owner
 	assert.ok((await viewer(my + '/subscribed' + page)).items[0].createdAt);
 	const body = { videoId: video, channelId: other, text: 'comment' };
 	const parent = await viewer('/comments', 201, 'POST', body);
-	await viewer('/comments', 201, 'POST', {
+	const reply = await viewer('/comments', 201, 'POST', {
 		...body,
 		parentCommentId: parent.id,
 	});
+	assert.equal(reply.parentRepliesCount, 1);
+	await viewer('/comments', 400, 'POST', {
+		...body,
+		parentCommentId: reply.id,
+	});
+	await viewer('/comments', 400, 'POST', { ...body, text: ' '.repeat(5) });
+	await viewer('/comments', 400, 'POST', { ...body, text: 'x'.repeat(5001) });
 	assert.equal(
 		(await guest('/comments/' + video + page)).items[0].repliesCount,
 		1,
 	);
 	const thread = '/comments/' + parent.id + '/replies';
 	assert.equal((await guest(thread)).length, 1);
+	const second = await viewer('/comments', 201, 'POST', {
+		...body,
+		text: '  second  ',
+		parentCommentId: parent.id,
+	});
+	assert.equal(second.parentRepliesCount, 2);
+	const firstPage = await guest(thread + '?page=1&limit=1');
+	assert.equal(firstPage.totalPages, 2);
+	assert.equal(firstPage.totalItems, 2);
+	assert.equal(firstPage.items.length, 1);
+	assert.equal(firstPage.items[0].id, second.id);
+	assert.equal(firstPage.items[0].parentCommentId, parent.id);
+	assert.equal(firstPage.items[0].text, 'second');
+	assert.equal(firstPage.items[0].channel.id, other);
+	assert.equal(firstPage.items[0].repliesCount, undefined);
+	assert.equal((await guest(thread + '?page=2&limit=1')).items[0].id, reply.id);
+	assert.deepEqual((await guest(thread + '?page=3&limit=1')).items, []);
+	await guest(thread + '?page=1', 400);
+	await guest(thread + '?page=1&limit=101', 400);
+	await db.query('UPDATE videos SET "allowComments"=false WHERE id=$1', [
+		video,
+	]);
+	await guest(thread + page, 403);
+	await guest('/comments/' + video + page, 403);
+	await viewer('/comments', 403, 'POST', body);
+	await db.query('UPDATE videos SET "allowComments"=true WHERE id=$1', [video]);
 	await owner(channel + path + '/visibility', 204, 'PATCH', {
 		visibility: 'private',
 	});

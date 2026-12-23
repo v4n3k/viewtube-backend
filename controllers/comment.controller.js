@@ -2,165 +2,82 @@ import { db } from '../db.js';
 import { ApiError, id, pagination } from '../utils/utils.js';
 import { mediaUrl } from '../utils/uploads.js';
 
+async function toComment(row) {
+	const { channelId, name, description, avatarUrl, userId, ...comment } = row;
+	const avatar = await mediaUrl(avatarUrl);
+	return {
+		...comment,
+		channel: {
+			id: channelId,
+			name,
+			description,
+			avatarUrl: avatar,
+			author: { id: userId, name, avatarUrl: avatar },
+		},
+	};
+}
+
+async function listComments({ videoId, parentCommentId }, paging) {
+	const roots = parentCommentId == null;
+	const filter = roots
+		? 'c."videoId" = $1 AND c."parentCommentId" IS NULL'
+		: 'c."parentCommentId" = $1';
+	const params = [roots ? videoId : parentCommentId];
+	const countReplies = roots
+		? ', (SELECT count(*)::int FROM comments r WHERE r."parentCommentId" = c.id) AS "repliesCount"'
+		: '';
+
+	let totalItems;
+	if (paging) {
+		const { rows } = await db.query(
+			`SELECT count(*)::int AS total FROM comments c WHERE ${filter}`,
+			params,
+		);
+		totalItems = rows[0].total;
+		params.push(paging.limit, paging.offset);
+	}
+
+	const { rows } = await db.query(
+		`SELECT c.id, c."videoId", c.text, c."createdAt", c."parentCommentId",
+		        c."channelId", ch.name, ch.description, ch."avatarUrl", ch."userId"
+		        ${countReplies}
+		   FROM comments c JOIN channels ch ON ch.id = c."channelId"
+		  WHERE ${filter}
+		  ORDER BY c."createdAt" DESC, c.id DESC
+		  ${paging ? 'LIMIT $2 OFFSET $3' : ''}`,
+		params,
+	);
+	const items = await Promise.all(rows.map(toComment));
+	if (!paging) return items;
+	return {
+		items,
+		currentPage: paging.page,
+		totalPages: Math.ceil(totalItems / paging.limit),
+		totalItems,
+	};
+}
+
 class CommentController {
 	async getCommentsByVideoId(req, res) {
-		const { videoId } = req.params;
-		const {
-			page: parsedPage,
-			limit: parsedLimit,
-			offset,
-		} = pagination(req.query);
-		const countResult = await db.query(
-			`SELECT COUNT(*) FROM comments WHERE "videoId" = $1 AND "parentCommentId" IS NULL`,
-			[videoId],
-		);
-
-		const totalItems = parseInt(countResult.rows[0].count, 10);
-		const totalPages = Math.ceil(totalItems / parsedLimit);
-
-		if (parsedPage > totalPages && totalPages > 0) {
-			return res.json({
-				items: [],
-				currentPage: parsedPage,
-				totalPages: totalPages,
-				totalItems: totalItems,
-			});
-		}
-
-		const commentsResult = await db.query(
-			`
-				SELECT
-					c.id AS "commentId",
-					c."videoId" AS "commentVideoId",
-					c.text AS "commentText",
-					c."createdAt" AS "commentCreatedAt",
-					c."parentCommentId" AS "parentCommentId",
-					(SELECT COUNT(*) FROM comments WHERE "parentCommentId" = c.id) AS "repliesCount",
-					ch.id AS "channelId",
-					ch.name AS "channelName",
-					ch.description AS "channelDescription",
-					ch."avatarUrl" AS "channelAvatarUrl",
-					ch."userId" AS "commenterUserId",
-					ch.name AS "commenterUsername",
-					ch."avatarUrl" AS "commenterAvatarUrl"
-				FROM
-					comments c
-				JOIN
-					channels ch ON c."channelId" = ch.id
-				WHERE
-					c."parentCommentId" IS NULL AND c."videoId" = $1
-				ORDER BY
-					c."createdAt" DESC,c.id DESC
-				LIMIT $2 OFFSET $3;
-  		`,
-			[videoId, parsedLimit, offset],
-		);
-
-		const comments = await Promise.all(
-			commentsResult.rows.map(async (row) => {
-				const channel = {
-					id: row.channelId,
-					name: row.channelName,
-					description: row.channelDescription,
-					avatarUrl: await mediaUrl(row.channelAvatarUrl),
-					author: {
-						id: row.commenterUserId,
-						name: row.commenterUsername,
-						avatarUrl: await mediaUrl(row.commenterAvatarUrl),
-					},
-				};
-
-				return {
-					id: row.commentId,
-					videoId: row.commentVideoId,
-					text: row.commentText,
-					createdAt: row.commentCreatedAt,
-					parentCommentId: row.parentCommentId,
-					channel: channel,
-					repliesCount: parseInt(row.repliesCount, 10),
-				};
-			}),
-		);
-
-		res.json({
-			items: comments,
-			currentPage: parsedPage,
-			totalPages: totalPages,
-			totalItems: totalItems,
-		});
+		const videoId = id(req.params.videoId);
+		res.json(await listComments({ videoId }, pagination(req.query)));
 	}
 
 	async getRepliesByCommentId(req, res) {
-		const commentId = parseInt(req.params.commentId);
-
-		if (!commentId) {
-			return res.status(400).json({ error: 'Missing required comment id' });
-		}
-
-		const repliesResult = await db.query(
-			`
-				SELECT
-					c.id AS "commentId",
-					c."videoId" AS "commentVideoId",
-					c.text AS "commentText",
-					c."createdAt" AS "commentCreatedAt",
-					c."parentCommentId" AS "parentCommentId",
-					ch.id AS "channelId",
-					ch.name AS "channelName",
-					ch.description AS "channelDescription",
-					ch."avatarUrl" AS "channelAvatarUrl",
-					ch."userId" AS "commenterUserId",
-					ch.name AS "commenterUsername",
-					ch."avatarUrl" AS "commenterAvatarUrl"
-				FROM
-					comments c
-				JOIN
-					channels ch ON c."channelId" = ch.id
-				WHERE
-					c."parentCommentId" = $1
-				ORDER BY
-					c."createdAt" DESC,c.id DESC;
-			`,
-			[commentId],
-		);
-
-		const replies = await Promise.all(
-			repliesResult.rows.map(async (row) => {
-				const channel = {
-					id: row.channelId,
-					name: row.channelName,
-					description: row.channelDescription,
-					avatarUrl: await mediaUrl(row.channelAvatarUrl),
-					author: {
-						id: row.commenterUserId,
-						name: row.commenterUsername,
-						avatarUrl: await mediaUrl(row.commenterAvatarUrl),
-					},
-				};
-
-				return {
-					id: row.commentId,
-					videoId: row.commentVideoId,
-					text: row.commentText,
-					createdAt: row.commentCreatedAt,
-					parentCommentId: row.parentCommentId,
-					channel: channel,
-				};
-			}),
-		);
-
-		res.json(replies);
+		const parentCommentId = id(req.params.commentId);
+		// Older clients expect an array when both pagination parameters are absent.
+		const paging =
+			req.query.page == null && req.query.limit == null
+				? null
+				: pagination(req.query);
+		res.json(await listComments({ parentCommentId }, paging));
 	}
 
 	async createComment(req, res) {
 		const { channelId, videoId, text, parentCommentId } = req.body;
-
-		if (!channelId || !videoId || !text) {
-			return res.status(400).json({ error: 'Missing required fields' });
-		}
-
 		if (typeof text !== 'string' || !text.trim() || text.length > 5000)
 			throw new ApiError(400, 'Invalid comment');
+
 		if (parentCommentId != null) {
 			const { rowCount } = await db.query(
 				'SELECT 1 FROM comments WHERE id=$1 AND "videoId"=$2 AND "parentCommentId" IS NULL',
@@ -168,10 +85,17 @@ class CommentController {
 			);
 			if (!rowCount) throw new ApiError(400, 'Invalid comment thread');
 		}
+
+		// The subquery sees the pre-insert snapshot, so include the new reply.
+		const count =
+			parentCommentId == null
+				? ''
+				: ', (SELECT count(*)::int + 1 FROM comments WHERE "parentCommentId" = $4) AS "parentRepliesCount"';
 		const {
 			rows: [comment],
 		} = await db.query(
-			'INSERT INTO comments ("videoId",text,"channelId","parentCommentId") VALUES ($1,$2,$3,$4) RETURNING id',
+			`INSERT INTO comments ("videoId", text, "channelId", "parentCommentId")
+			 VALUES ($1, $2, $3, $4) RETURNING id${count}`,
 			[videoId, text.trim(), channelId, parentCommentId],
 		);
 		res.status(201).json(comment);
