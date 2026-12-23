@@ -28,6 +28,9 @@ Express, PostgreSQL и S3-совместимое хранилище. Согла�
 
 ## Изменения API
 
+- `GET /api/comments/:videoId?page=1&limit=30` возвращает страницу корневых комментариев со счётчиками `repliesCount`. Для ответов используйте `GET /api/comments/:commentId/replies?page=1&limit=10`. Без обоих параметров маршрут ответов сохраняет прежний формат массива.
+- `POST /api/comments` возвращает `id` созданного комментария. При ответе на корневой комментарий того же видео передайте `parentCommentId`. Тогда в ответе также придёт `parentRepliesCount` с учётом новой записи. Обновляйте API до клиента.
+
 - `GET /api/auth/check_token` возвращает `null` либо объект с `userId`, `login` и `channelId`. Отсутствие активного канала обозначается `null`.
 - `GET /api/videos/:videoId` и `GET /api/channels/:channelId` работают для гостей. Персональные поля определяются по cookie.
 - `GET /api/me/channels` возвращает каналы владельца. Выбор канала выполняется через `POST /api/channels/select/:channelId`.
