@@ -40,6 +40,14 @@ CREATE TABLE IF NOT EXISTS "comments" (
   "createdAt" TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
 
+CREATE INDEX IF NOT EXISTS comments_video_roots_idx
+  ON comments ("videoId", "createdAt" DESC, id DESC)
+  WHERE "parentCommentId" IS NULL;
+
+CREATE INDEX IF NOT EXISTS comments_parent_idx
+  ON comments ("parentCommentId", "createdAt" DESC, id DESC)
+  WHERE "parentCommentId" IS NOT NULL;
+
 CREATE TABLE IF NOT EXISTS "videoReactions" (
   "channelId" INTEGER NOT NULL REFERENCES "channels"("id") ON DELETE CASCADE,
   "videoId" INTEGER NOT NULL REFERENCES "videos"("id") ON DELETE CASCADE,
