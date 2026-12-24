@@ -1,9 +1,10 @@
+import { extractAccentColor } from '../utils/accentColor.js';
 import { db } from '../db.js';
 import { ApiError, id, pagination } from '../utils/utils.js';
 import { mediaUrl, storeMedia, videoDuration } from '../utils/uploads.js';
 
 const publicOnly = "v.visibility='public'";
-const listFields = `v.id,v.title,v.description,v."previewUrl",v.duration,v.views,v."createdAt",v.visibility,
+const listFields = `v.id,v.title,v.description,v."previewUrl",v."accentColor",v.duration,v.views,v."createdAt",v.visibility,
  c.id AS "channelId",c.name AS "channelName",c."avatarUrl" AS "channelAvatar"`;
 
 // Only internal SQL fragments go into the template. All request values are parameters.
@@ -232,17 +233,22 @@ class VideoController {
 		)
 			throw new ApiError(400, 'Invalid video details');
 		const file = req.files.videoFile[0];
+		const preview = req.files.previewFile[0];
 		const duration = await videoDuration(file);
+		const accentColor = await extractAccentColor(preview.path).catch(() => {
+			throw new ApiError(415, 'Invalid or unsupported preview');
+		});
 		const video = await storeMedia(
 			[
 				['videos/' + channelId, file],
-				['previews/' + channelId, req.files.previewFile[0]],
+				['previews/' + channelId, preview],
 			],
 			async (videoKey, previewKey) => {
 				const {
 					rows: [created],
 				} = await db.query(
-					'INSERT INTO videos (title, description,"videoUrl","previewUrl","channelId",duration) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id',
+					`INSERT INTO videos (title, description, "videoUrl", "previewUrl", "channelId", duration, "accentColor")
+					 VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id, "accentColor"`,
 					[
 						title.trim(),
 						description,
@@ -250,13 +256,13 @@ class VideoController {
 						previewKey,
 						channelId,
 						duration,
+						accentColor,
 					],
 				);
 				if (!created?.id) throw new ApiError(500, 'Failed to create video');
 				return created;
 			},
 		);
-		console.log('video: ', video);
 		res.status(201).json(video);
 	}
 	async getVideoStats(req, res) {

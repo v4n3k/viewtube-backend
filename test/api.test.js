@@ -152,9 +152,29 @@ test('Guest can read public content. Private content and mutations require owner
 		new Blob([bytes], { type: 'video/webm' }),
 		'sample.webm',
 	);
-	const { id: video } = await owner(upload, 201, 'POST', form);
+	const invalidPng = image.slice(0, 12, 'image/png');
+	form.set('previewFile', invalidPng, 'broken.png');
+	await owner(upload, 415, 'POST', form);
+	// One blue pixel and two red pixels.
+	const preview = Buffer.from(
+		'iVBORw0KGgoAAAANSUhEUgAAAAMAAAABCAIAAACUgoPjAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAAEklEQVQImWNgYPj/n4HhPwMDAA/6Av6ziihzAAAAAElFTkSuQmCC',
+		'base64',
+	);
+	form.set(
+		'previewFile',
+		new Blob([preview], { type: 'image/png' }),
+		'preview.png',
+	);
+	const { id: video, accentColor } = await owner(upload, 201, 'POST', form);
+	assert.equal(accentColor, '#ff0000');
+	const stored = await db.query(
+		'SELECT "accentColor" FROM videos WHERE id=$1',
+		[video],
+	);
+	assert.equal(stored.rows[0].accentColor, accentColor);
 	const path = '/videos/' + video;
 	const detail = await guest(path);
+	assert.equal(detail.accentColor, accentColor);
 	assert.equal(detail.isLiked, false);
 	assert.equal(detail.channel.name, 'creator');
 	const media = new URL(detail.videoUrl);
@@ -164,6 +184,7 @@ test('Guest can read public content. Private content and mutations require owner
 	const feed = await guest('/videos' + page);
 	assert.equal(feed.items[0].videoUrl, undefined);
 	assert.equal(feed.items[0].id, video);
+	assert.equal(feed.items[0].accentColor, accentColor);
 	await guest('/videos?page=1&limit=1000', 400);
 	await guest(path, 401, 'DELETE');
 	await viewer(path, 404, 'DELETE');
@@ -320,4 +341,28 @@ test('session and protected endpoints handle absent or expired cookies', async (
 	});
 	assert.equal(await result.json(), null);
 	assert.match(result.headers.get('set-cookie'), /Expires=Thu, 01 Jan 1970/);
+});
+
+test('migration invalidates legacy colors once and preserves calculated accents on restart', async () => {
+	const { initializeDatabase } = await import('../db.js');
+	const { id } = await account('migration');
+	await db.query(
+		'ALTER TABLE videos RENAME COLUMN "accentColor" TO "dominantColor"',
+	);
+	const {
+		rows: [video],
+	} = await db.query(
+		`INSERT INTO videos ("channelId", title, "videoUrl", "dominantColor")
+		 VALUES ($1,'Legacy','videos/test','#ffffff') RETURNING id`,
+		[id],
+	);
+	await initializeDatabase();
+	const read = () => client()('/videos/' + video.id);
+	assert.equal((await read()).accentColor, null);
+	await db.query('UPDATE videos SET "accentColor"=$1 WHERE id=$2', [
+		'#123456',
+		video.id,
+	]);
+	await initializeDatabase();
+	assert.equal((await read()).accentColor, '#123456');
 });

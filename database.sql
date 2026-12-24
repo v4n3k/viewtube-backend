@@ -31,6 +31,20 @@ CREATE TABLE IF NOT EXISTS "videos" (
   "createdAt" TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
 
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = current_schema() AND table_name = 'videos' AND column_name = 'dominantColor'
+  ) THEN
+    ALTER TABLE videos RENAME COLUMN "dominantColor" TO "accentColor";
+    -- The old histogram values cannot identify an accent. Queue them for backfill once.
+    UPDATE videos SET "accentColor" = NULL WHERE "accentColor" IS NOT NULL;
+  END IF;
+END $$;
+
+ALTER TABLE videos ADD COLUMN IF NOT EXISTS "accentColor" VARCHAR(7);
+
 CREATE TABLE IF NOT EXISTS "comments" (
   "id" SERIAL PRIMARY KEY,
   "channelId" INTEGER NOT NULL REFERENCES "channels"("id") ON DELETE CASCADE,
