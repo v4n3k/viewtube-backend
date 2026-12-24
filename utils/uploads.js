@@ -1,17 +1,18 @@
 import {
 	DeleteObjectCommand,
-	PutObjectCommand,
 	GetObjectCommand,
+	PutObjectCommand,
 } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
+import ffprobe from '@ffprobe-installer/ffprobe';
+import multer from 'multer';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { open, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { promisify } from 'node:util';
-import ffprobe from '@ffprobe-installer/ffprobe';
-import multer from 'multer';
+import { extractAccentColor } from './accentColor.js';
 import { s3 } from '../config/s3.js';
 import { ApiError, env, handleError } from './utils.js';
 
@@ -120,17 +121,34 @@ export async function videoDuration(file) {
 }
 
 // Store keys, not temporary credentials. Older records contain absolute S3 locations.
+function mediaKey(value) {
+	const bucket = env('S3_BUCKET_NAME');
+	if (!/^https?:\/\//.test(value)) return value;
+	const url = new URL(value);
+	const path = decodeURIComponent(url.pathname.slice(1));
+	if (path.startsWith(bucket + '/')) return path.slice(bucket.length + 1);
+	if (url.hostname.startsWith(bucket + '.')) return path;
+	return null;
+}
+
+export async function storedAccentColor(value) {
+	const key = mediaKey(value);
+	if (!key) throw new Error('Preview outside configured bucket');
+	const { Body, ContentLength } = await s3.send(
+		new GetObjectCommand({ Bucket: env('S3_BUCKET_NAME'), Key: key }),
+	);
+	if (!ContentLength || ContentLength > imageLimit) {
+		Body.destroy();
+		throw new Error('Invalid preview size');
+	}
+	return extractAccentColor(await Body.transformToByteArray());
+}
+
 export function mediaUrl(value) {
 	if (!value) return null;
+	const key = mediaKey(value);
+	if (!key) return value;
 	const bucket = env('S3_BUCKET_NAME');
-	let key = value;
-	if (/^https?:\/\//.test(value)) {
-		const url = new URL(value);
-		const path = decodeURIComponent(url.pathname.slice(1));
-		if (path.startsWith(bucket + '/')) key = path.slice(bucket.length + 1);
-		else if (url.hostname.startsWith(bucket + '.')) key = path;
-		else return value;
-	}
 	return getSignedUrl(s3, new GetObjectCommand({ Bucket: bucket, Key: key }), {
 		expiresIn: 3600,
 	});

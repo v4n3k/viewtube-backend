@@ -7,6 +7,7 @@
 	"scripts": {
 		"start": "cross-env NODE_ENV=prod node index.js",
 		"dev": "cross-env NODE_ENV=dev nodemon index.js",
+		"backfill:colors": "node scripts/backfill-colors.js",
 		"test": "node --test"
 	},
 	"keywords": [],
