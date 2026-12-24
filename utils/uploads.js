@@ -10,7 +10,7 @@ import sharp from 'sharp';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { open, unlink } from 'node:fs/promises';
+import { open, rename, rm, stat, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { promisify } from 'node:util';
 import { extractAccentColor } from './accentColor.js';
@@ -106,6 +106,27 @@ async function prepareImage(file) {
 	} catch (error) {
 		if (error instanceof ApiError) throw error;
 		throw new ApiError(415, 'Invalid or unsupported image');
+	}
+}
+
+export async function fastStart(file) {
+	if (formats[file.mimetype] !== 'mov') return;
+	const output = file.path + '.faststart';
+	try {
+		await promisify(execFile)(
+			process.env.QT_FASTSTART_PATH || 'qt-faststart',
+			[file.path, output],
+			{ timeout: 60_000 },
+		);
+		const { size } = await stat(output);
+		if (!size || size > videoLimit) return;
+		await rename(output, file.path);
+		file.size = size;
+	} catch (error) {
+		if (error.code !== 'ENOENT')
+			console.warn('Skipping fast start:', error.code);
+	} finally {
+		await rm(output, { force: true });
 	}
 }
 

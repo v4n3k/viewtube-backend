@@ -2,6 +2,7 @@ import { extractAccentColor } from '../utils/accentColor.js';
 import { db } from '../db.js';
 import { ApiError, id, pagination } from '../utils/utils.js';
 import {
+	fastStart,
 	mediaUrl,
 	publicImageUrl,
 	storeMedia,
@@ -253,6 +254,7 @@ class VideoController {
 		const accentColor = await extractAccentColor(preview.path).catch(() => {
 			throw new ApiError(415, 'Invalid or unsupported preview');
 		});
+		await fastStart(file);
 		const video = await storeMedia(
 			[
 				['videos/' + channelId, file],

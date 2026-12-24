@@ -435,3 +435,22 @@ test('backfill processes missing colors before enforcing NOT NULL', async () => 
 		{ code: '23502' },
 	);
 });
+
+test('FFmpeg fast start moves the MP4 index before media data', async (context) => {
+	const { fastStart } = await import('../utils/uploads.js');
+	try {
+		execFileSync(process.env.QT_FASTSTART_PATH || 'qt-faststart', [], {
+			stdio: 'ignore',
+		});
+	} catch (error) {
+		if (error.code === 'ENOENT')
+			return context.skip('qt-faststart is optional');
+	}
+	const path = join(directory, 'sample.mp4');
+	const header = Buffer.from('000000106674797069736f6d00000000', 'hex');
+	const data = Buffer.from('0000000c6d64617401020304', 'hex');
+	const index = Buffer.from('000000106d6f6f760000000866726565', 'hex');
+	await writeFile(path, Buffer.concat([header, data, index]));
+	await fastStart({ path, mimetype: 'video/mp4' });
+	assert.deepEqual(await readFile(path), Buffer.concat([header, index, data]));
+});
