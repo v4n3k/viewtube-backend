@@ -6,6 +6,7 @@ import {
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import ffprobe from '@ffprobe-installer/ffprobe';
 import multer from 'multer';
+import sharp from 'sharp';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
@@ -19,6 +20,7 @@ import { ApiError, env, handleError } from './utils.js';
 const imageLimit = 15 * 1024 * 1024;
 const videoLimit = 800 * 1024 * 1024;
 const imageTypes = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
+const imageWidths = { avatarFile: 512, bannerFile: 2560, previewFile: 1280 };
 const formats = {
 	'video/mp4': 'mov',
 	'video/webm': 'matroska',
@@ -88,6 +90,25 @@ async function validateImage(file) {
 	if (!matches[file.mimetype]) throw new ApiError(415, 'Invalid image');
 }
 
+async function prepareImage(file) {
+	const width = imageWidths[file.fieldname];
+	try {
+		const buffer = await sharp(file.path, {
+			animated: true,
+			limitInputPixels: 64_000_000,
+		})
+			.autoOrient()
+			.resize(width, width, { fit: 'inside', withoutEnlargement: true })
+			.webp({ quality: 85 })
+			.toBuffer();
+		if (buffer.length > imageLimit) throw new ApiError(413, 'Image too large');
+		return { buffer, size: buffer.length, mimetype: 'image/webp' };
+	} catch (error) {
+		if (error instanceof ApiError) throw error;
+		throw new ApiError(415, 'Invalid or unsupported image');
+	}
+}
+
 export async function videoDuration(file) {
 	try {
 		const { stdout } = await promisify(execFile)(
@@ -132,16 +153,30 @@ function mediaKey(value) {
 }
 
 export async function storedAccentColor(value) {
+	const { body } = await readImage(value);
+	return extractAccentColor(await body.transformToByteArray());
+}
+
+export function publicImageUrl(kind, id, value) {
+	if (!value || !mediaKey(value)) return value;
+	return `/media/${kind}/${id}`;
+}
+
+export async function readImage(value) {
 	const key = mediaKey(value);
-	if (!key) throw new Error('Preview outside configured bucket');
-	const { Body, ContentLength } = await s3.send(
+	if (!key) throw new ApiError(404, 'Image not found');
+	const { Body, ContentType, ContentLength } = await s3.send(
 		new GetObjectCommand({ Bucket: env('S3_BUCKET_NAME'), Key: key }),
 	);
-	if (!ContentLength || ContentLength > imageLimit) {
+	if (
+		!imageTypes.includes(ContentType) ||
+		!ContentLength ||
+		ContentLength > imageLimit
+	) {
 		Body.destroy();
-		throw new Error('Invalid preview size');
+		throw new ApiError(415, 'Invalid image');
 	}
-	return extractAccentColor(await Body.transformToByteArray());
+	return { body: Body, type: ContentType, size: ContentLength };
 }
 
 export function mediaUrl(value) {
@@ -158,7 +193,9 @@ export async function storeMedia(entries, save) {
 	const bucket = env('S3_BUCKET_NAME');
 	const keys = [];
 	try {
-		for (const [prefix, file] of entries) {
+		for (const [prefix, source] of entries) {
+			const file =
+				source.fieldname === 'videoFile' ? source : await prepareImage(source);
 			const key =
 				prefix +
 				'/' +
@@ -174,7 +211,7 @@ export async function storeMedia(entries, save) {
 					ContentLength: file.size,
 					Bucket: bucket,
 					Key: key,
-					Body: createReadStream(file.path),
+					Body: file.buffer ?? createReadStream(file.path),
 					ContentType: file.mimetype,
 				}),
 			);

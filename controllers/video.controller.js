@@ -1,11 +1,22 @@
 import { extractAccentColor } from '../utils/accentColor.js';
 import { db } from '../db.js';
 import { ApiError, id, pagination } from '../utils/utils.js';
-import { mediaUrl, storeMedia, videoDuration } from '../utils/uploads.js';
+import {
+	mediaUrl,
+	publicImageUrl,
+	storeMedia,
+	videoDuration,
+} from '../utils/uploads.js';
 
 const publicOnly = "v.visibility='public'";
 const listFields = `v.id,v.title,v.description,v."previewUrl",COALESCE(v."accentColor",'#808080') AS "accentColor",v.duration,v.views,v."createdAt",v.visibility,
  c.id AS "channelId",c.name AS "channelName",c."avatarUrl" AS "channelAvatar"`;
+
+function previewUrl(video) {
+	return video.visibility === 'public'
+		? publicImageUrl('previews', video.id, video.previewUrl)
+		: mediaUrl(video.previewUrl);
+}
 
 // Only internal SQL fragments go into the template. All request values are parameters.
 async function listVideos(
@@ -28,8 +39,12 @@ async function listVideos(
 	const items = await Promise.all(
 		rows.map(async (row) => ({
 			...row,
-			previewUrl: await mediaUrl(row.previewUrl),
-			channelAvatar: await mediaUrl(row.channelAvatar),
+			previewUrl: await previewUrl(row),
+			channelAvatar: publicImageUrl(
+				'avatars',
+				row.channelId,
+				row.channelAvatar,
+			),
 		})),
 	);
 	res.json({
@@ -102,12 +117,12 @@ class VideoController {
 		} = row;
 		res.json({
 			...video,
-			previewUrl: await mediaUrl(video.previewUrl),
+			previewUrl: await previewUrl(video),
 			videoUrl: await mediaUrl(video.videoUrl),
 			channel: {
 				id: channelId,
 				name: channelName,
-				avatarUrl: await mediaUrl(channelAvatar),
+				avatarUrl: publicImageUrl('avatars', channelId, channelAvatar),
 				subscribersCount,
 				isSubscribed,
 			},

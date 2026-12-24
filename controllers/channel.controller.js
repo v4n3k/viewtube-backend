@@ -1,13 +1,13 @@
 import { db } from '../db.js';
 import { ApiError, id } from '../utils/utils.js';
-import { mediaUrl, storeMedia } from '../utils/uploads.js';
+import { publicImageUrl, storeMedia } from '../utils/uploads.js';
 import { activeChannel, setSession } from '../utils/session.js';
 
-async function present(channel) {
+function present(channel) {
 	return {
 		...channel,
-		avatarUrl: await mediaUrl(channel.avatarUrl),
-		bannerUrl: await mediaUrl(channel.bannerUrl),
+		avatarUrl: publicImageUrl('avatars', channel.id, channel.avatarUrl),
+		bannerUrl: publicImageUrl('banners', channel.id, channel.bannerUrl),
 	};
 }
 const fields = `c.id,c.name,c.description,c."avatarUrl",c."bannerUrl",c."createdAt",
@@ -25,7 +25,7 @@ class ChannelController {
 			[id(req.params.channelId), req.session?.channelId],
 		);
 		if (!channel) throw new ApiError(404, 'Channel not found');
-		res.json(await present(channel));
+		res.json(present(channel));
 	}
 	async getChannelsByUserId(req, res) {
 		const { rows } = await db.query(
@@ -34,7 +34,7 @@ class ChannelController {
  FROM channels c WHERE c."userId"=$1 ORDER BY c.id DESC`,
 			[req.session.userId],
 		);
-		res.json(await Promise.all(rows.map(present)));
+		res.json(rows.map(present));
 	}
 	async createChannel(req, res) {
 		const { userId } = req.session;

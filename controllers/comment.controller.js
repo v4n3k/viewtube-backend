@@ -1,10 +1,10 @@
 import { db } from '../db.js';
 import { ApiError, id, pagination } from '../utils/utils.js';
-import { mediaUrl } from '../utils/uploads.js';
+import { publicImageUrl } from '../utils/uploads.js';
 
-async function toComment(row) {
+function toComment(row) {
 	const { channelId, name, description, avatarUrl, userId, ...comment } = row;
-	const avatar = await mediaUrl(avatarUrl);
+	const avatar = publicImageUrl('avatars', channelId, avatarUrl);
 	return {
 		...comment,
 		channel: {
@@ -47,7 +47,7 @@ async function listComments({ videoId, parentCommentId }, paging) {
 		  ${paging ? 'LIMIT $2 OFFSET $3' : ''}`,
 		params,
 	);
-	const items = await Promise.all(rows.map(toComment));
+	const items = rows.map(toComment);
 	if (!paging) return items;
 	return {
 		items,

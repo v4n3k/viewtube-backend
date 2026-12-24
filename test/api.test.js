@@ -1,7 +1,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { promisify } from 'node:util';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
@@ -165,10 +165,16 @@ test('Guest can read public content. Private content and mutations require owner
 	form.set('previewFile', invalidPng, 'broken.png');
 	await owner(upload, 415, 'POST', form);
 	// One blue pixel and two red pixels.
-	const preview = Buffer.from(
-		'iVBORw0KGgoAAAANSUhEUgAAAAMAAAABCAIAAACUgoPjAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAAEklEQVQImWNgYPj/n4HhPwMDAA/6Av6ziihzAAAAAElFTkSuQmCC',
-		'base64',
-	);
+	const preview = await sharp(
+		Buffer.from(
+			'iVBORw0KGgoAAAANSUhEUgAAAAMAAAABCAIAAACUgoPjAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAAEklEQVQImWNgYPj/n4HhPwMDAA/6Av6ziihzAAAAAElFTkSuQmCC',
+			'base64',
+		),
+	)
+		.resize(1500, 500, { kernel: 'nearest' })
+		.withMetadata()
+		.png()
+		.toBuffer();
 	form.set(
 		'previewFile',
 		new Blob([preview], { type: 'image/png' }),
@@ -186,6 +192,21 @@ test('Guest can read public content. Private content and mutations require owner
 	assert.equal(detail.accentColor, accentColor);
 	assert.equal(detail.isLiked, false);
 	assert.equal(detail.channel.name, 'creator');
+	assert.equal(detail.previewUrl, '/media/previews/' + video);
+	assert.equal(detail.channel.avatarUrl, '/media/avatars/' + id);
+	const banner = (await guest(channel)).bannerUrl;
+	assert.equal(banner, '/media/banners/' + id);
+	for (const url of [detail.previewUrl, detail.channel.avatarUrl, banner]) {
+		const response = await fetch(api + url);
+		assert.equal(response.status, 200);
+		assert.equal(response.headers.get('content-type'), 'image/webp');
+		const metadata = await sharp(await response.arrayBuffer()).metadata();
+		assert.equal(metadata.format, 'webp');
+		assert.equal(metadata.width, url === detail.previewUrl ? 1280 : 1);
+		assert.equal(metadata.exif, undefined);
+	}
+	await guest(detail.previewUrl, 200, 'HEAD');
+	await guest('/media/videos/' + video, 404);
 	const media = new URL(detail.videoUrl);
 	assert.ok(media.searchParams.has('X-Amz-Signature'));
 	assert.deepEqual(objects.get(media.pathname), bytes);
@@ -194,6 +215,8 @@ test('Guest can read public content. Private content and mutations require owner
 	assert.equal(feed.items[0].videoUrl, undefined);
 	assert.equal(feed.items[0].id, video);
 	assert.equal(feed.items[0].accentColor, accentColor);
+	assert.equal(feed.items[0].previewUrl, detail.previewUrl);
+	assert.equal(feed.items[0].channelAvatar, detail.channel.avatarUrl);
 	await guest('/videos?page=1&limit=1000', 400);
 	await guest(path, 401, 'DELETE');
 	await viewer(path, 404, 'DELETE');
@@ -286,6 +309,10 @@ test('Guest can read public content. Private content and mutations require owner
 	await owner(channel + path + '/visibility', 204, 'PATCH', {
 		visibility: 'private',
 	});
+	await guest(detail.previewUrl, 404);
+	await guest(detail.previewUrl, 404, 'HEAD');
+	const privatePreview = new URL((await owner(path)).previewUrl);
+	assert.ok(privatePreview.searchParams.has('X-Amz-Signature'));
 	await guest(path, 404);
 	await viewer(path, 404);
 	await guest(thread, 404);

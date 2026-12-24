@@ -6,6 +6,7 @@ import { router as auth } from './routes/auth.routes.js';
 import { router as videos } from './routes/video.routes.js';
 import { router as channels } from './routes/channel.routes.js';
 import { router as comments } from './routes/comment.routes.js';
+import { router as media } from './routes/media.routes.js';
 import { router as subscriptions } from './routes/subscription.routes.js';
 import { env, errorHandler } from './utils/utils.js';
 import { readSession } from './utils/session.js';
@@ -31,6 +32,7 @@ export function createApp() {
 	app.use(
 		'/api',
 		express.json(),
+		media,
 		cookieParser(),
 		readSession,
 		auth,
