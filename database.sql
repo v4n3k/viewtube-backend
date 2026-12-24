@@ -38,12 +38,26 @@ BEGIN
     WHERE table_schema = current_schema() AND table_name = 'videos' AND column_name = 'dominantColor'
   ) THEN
     ALTER TABLE videos RENAME COLUMN "dominantColor" TO "accentColor";
+    ALTER TABLE videos ALTER COLUMN "accentColor" DROP NOT NULL;
     -- The old histogram values cannot identify an accent. Queue them for backfill once.
     UPDATE videos SET "accentColor" = NULL WHERE "accentColor" IS NOT NULL;
   END IF;
 END $$;
 
 ALTER TABLE videos ADD COLUMN IF NOT EXISTS "accentColor" VARCHAR(7);
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = current_schema() AND table_name = 'videos'
+      AND column_name = 'accentColor' AND is_nullable = 'YES'
+  ) THEN
+    UPDATE videos SET "accentColor" = '#808080' WHERE "accentColor" IS NULL AND "previewUrl" IS NULL;
+    IF NOT EXISTS (SELECT 1 FROM videos WHERE "accentColor" IS NULL) THEN
+      ALTER TABLE videos ALTER COLUMN "accentColor" SET NOT NULL;
+    END IF;
+  END IF;
+END $$;
 
 CREATE TABLE IF NOT EXISTS "comments" (
   "id" SERIAL PRIMARY KEY,

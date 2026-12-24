@@ -4,7 +4,7 @@ import { ApiError, id, pagination } from '../utils/utils.js';
 import { mediaUrl, storeMedia, videoDuration } from '../utils/uploads.js';
 
 const publicOnly = "v.visibility='public'";
-const listFields = `v.id,v.title,v.description,v."previewUrl",v."accentColor",v.duration,v.views,v."createdAt",v.visibility,
+const listFields = `v.id,v.title,v.description,v."previewUrl",COALESCE(v."accentColor",'#808080') AS "accentColor",v.duration,v.views,v."createdAt",v.visibility,
  c.id AS "channelId",c.name AS "channelName",c."avatarUrl" AS "channelAvatar"`;
 
 // Only internal SQL fragments go into the template. All request values are parameters.

@@ -1,11 +1,13 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { promisify } from 'node:util';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import sharp from 'sharp';
 
 let directory, cluster, db, server, storage, api, started;
 const objects = new Map();
@@ -39,6 +41,13 @@ before(async () => {
 	]);
 	started = true;
 	storage = createServer(async (req, res) => {
+		if (req.method === 'GET') {
+			const object = objects.get(req.url.split('?')[0]);
+			if (!object) return res.writeHead(404).end();
+			res.setHeader('Content-Type', 'image/webp');
+			res.setHeader('Content-Length', object.length);
+			return res.end(object);
+		}
 		const chunks = [];
 		for await (const chunk of req) chunks.push(chunk);
 		if (req.method === 'PUT')
@@ -358,11 +367,44 @@ test('migration invalidates legacy colors once and preserves calculated accents 
 	);
 	await initializeDatabase();
 	const read = () => client()('/videos/' + video.id);
-	assert.equal((await read()).accentColor, null);
+	assert.equal((await read()).accentColor, '#808080');
+	await assert.rejects(
+		db.query('UPDATE videos SET "accentColor"=NULL WHERE id=$1', [video.id]),
+		{ code: '23502' },
+	);
 	await db.query('UPDATE videos SET "accentColor"=$1 WHERE id=$2', [
 		'#123456',
 		video.id,
 	]);
 	await initializeDatabase();
 	assert.equal((await read()).accentColor, '#123456');
+});
+
+test('backfill processes missing colors before enforcing NOT NULL', async () => {
+	const { id } = await account('backfill');
+	const key = 'previews/legacy';
+	objects.set(
+		'/test-bucket/' + key,
+		await sharp({
+			create: { width: 4, height: 4, channels: 3, background: '#ff0000' },
+		})
+			.webp({ lossless: true })
+			.toBuffer(),
+	);
+	await db.query('ALTER TABLE videos ALTER COLUMN "accentColor" DROP NOT NULL');
+	const {
+		rows: [video],
+	} = await db.query(
+		`INSERT INTO videos ("channelId", title, "videoUrl", "previewUrl")
+		 VALUES ($1,'Backfill','videos/test',$2) RETURNING id`,
+		[id, key],
+	);
+	const read = () => client()('/videos/' + video.id);
+	assert.equal((await read()).accentColor, '#808080');
+	await promisify(execFile)(process.execPath, ['scripts/backfill-colors.js']);
+	assert.equal((await read()).accentColor, '#ff0000');
+	await assert.rejects(
+		db.query('UPDATE videos SET "accentColor"=NULL WHERE id=$1', [video.id]),
+		{ code: '23502' },
+	);
 });

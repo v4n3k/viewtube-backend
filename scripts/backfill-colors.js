@@ -29,6 +29,9 @@ try {
 		}
 	}
 	console.log('Preview colors saved:', updated, 'of', rows.length);
+	if (!process.exitCode) {
+		await db.query('ALTER TABLE videos ALTER COLUMN "accentColor" SET NOT NULL');
+	}
 } finally {
 	await db.end();
 }
