@@ -98,6 +98,7 @@ class VideoController {
 			rows: [row],
 		} = await db.query(
 			`SELECT ${listFields},v."videoUrl",v."allowComments",
+ (SELECT count(*)::int FROM "videoReactions" WHERE "videoId"=v.id AND "reactionType"='like') AS "likesCount",
  (SELECT count(*)::int FROM subscriptions WHERE "subscribedToChannelId"=c.id) AS "subscribersCount",
  EXISTS(SELECT 1 FROM subscriptions WHERE "subscriberChannelId"=$2 AND "subscribedToChannelId"=c.id) AS "isSubscribed",
  EXISTS(SELECT 1 FROM "watchLater" WHERE "channelId"=$2 AND "videoId"=v.id) AS "isSaved",

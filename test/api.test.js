@@ -191,6 +191,7 @@ test('Guest can read public content. Private content and mutations require owner
 	const detail = await guest(path);
 	assert.equal(detail.accentColor, accentColor);
 	assert.equal(detail.isLiked, false);
+	assert.equal(detail.likesCount, 0);
 	assert.equal(detail.channel.name, 'creator');
 	assert.equal(detail.previewUrl, '/media/previews/' + video);
 	assert.equal(detail.channel.avatarUrl, '/media/avatars/' + id);
@@ -254,8 +255,15 @@ test('Guest can read public content. Private content and mutations require owner
 	assert.equal(days.length, 7);
 	assert.equal(days[6].value, 1);
 	await owner(path + '/stats?metricType=view&granularity=invalid', 400);
-	assert.equal((await viewer(path)).isLiked, true);
-	assert.equal((await guest(path)).isLiked, false);
+	const liked = await viewer(path);
+	assert.equal(liked.isLiked, true);
+	assert.equal(liked.likesCount, 1);
+	const guestDetail = await guest(path);
+	assert.equal(guestDetail.isLiked, false);
+	assert.equal(guestDetail.likesCount, 1);
+	await viewer(my + path + '/dislike', 204, 'POST');
+	assert.equal((await guest(path)).likesCount, 0);
+	await viewer(my + path + '/like', 204, 'POST');
 	await viewer('/subscriptions', 201, 'POST', {
 		subscriberChannelId: other,
 		subscribeToChannelId: id,
