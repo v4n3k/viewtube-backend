@@ -10,7 +10,9 @@ router.get('/me/channels', requireUser, route(channel.getChannelsByUserId));
 router.post(
 	'/channels',
 	requireUser,
-	...uploadFiles(['avatarFile', 'bannerFile'], channel.createChannel),
+	...uploadFiles(['avatarFile', 'bannerFile'], channel.createChannel, {
+		required: false,
+	}),
 );
 router.post(
 	'/channels/select/:channelId',

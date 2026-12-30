@@ -181,6 +181,45 @@ test('registration creates one active channel and applies the same name limit to
 	assert.equal((await call('/me/channels')).length, 2);
 });
 
+test('manual channel creation requires only a name and handles each image independently', async () => {
+	const { call } = await account('channels');
+	const form = new FormData();
+	form.set('name', '   ');
+	await call('/channels', 400, 'POST', form);
+	form.set('name', '  Studio  ');
+	const size = objects.size;
+	const { id } = await call('/channels', 201, 'POST', form);
+	assert.equal((await call('/auth/check_token')).channelId, id);
+	const channel = await call('/channels/' + id);
+	assert.equal(channel.name, 'Studio');
+	assert.equal(channel.description, '');
+	assert.equal(channel.avatarUrl, null);
+	assert.equal(channel.bannerUrl, null);
+	assert.equal(objects.size, size);
+
+	form.set('description', 'x'.repeat(1001));
+	await call('/channels', 400, 'POST', form);
+	form.set('description', '  About  ');
+	form.set('avatarFile', image.slice(0, 12, 'image/png'), 'broken.png');
+	await call('/channels', 415, 'POST', form);
+	for (const field of ['avatarFile', 'bannerFile']) {
+		form.set(field, image, 'picture.png');
+		const { id } = await call('/channels', 201, 'POST', form);
+		const created = await call('/channels/' + id);
+		assert.equal(created.description, 'About');
+		assert.equal(
+			created.avatarUrl,
+			field === 'avatarFile' ? '/media/avatars/' + id : null,
+		);
+		assert.equal(
+			created.bannerUrl,
+			field === 'bannerFile' ? '/media/banners/' + id : null,
+		);
+		form.delete(field);
+	}
+	assert.equal(objects.size, size + 2);
+});
+
 test('Guest can read public content. Private content and mutations require ownership', async () => {
 	const guest = client();
 	const { call: owner, id: initial } = await account('creator');
@@ -197,6 +236,7 @@ test('Guest can read public content. Private content and mutations require owner
 	form.set('title', 'Sample');
 	form.set('description', 'Description');
 	form.set('previewFile', image, 'preview.png');
+	await owner(upload, 400, 'POST', form);
 	form.set('videoFile', new Blob(['bad'], { type: 'video/webm' }), 'bad.webm');
 	await owner(upload, 415, 'POST', form);
 	const bytes = await readFile(new URL('fixtures/tiny.webm', import.meta.url));

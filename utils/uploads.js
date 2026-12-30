@@ -33,7 +33,7 @@ const formats = {
 };
 const videoTypes = Object.keys(formats);
 
-export function uploadFiles(fields, controller) {
+export function uploadFiles(fields, controller, { required = true } = {}) {
 	const upload = multer({
 		dest: tmpdir(),
 		limits: {
@@ -58,7 +58,7 @@ export function uploadFiles(fields, controller) {
 		handleError(async (req, res) => {
 			const files = Object.values(req.files ?? {}).flat();
 			try {
-				if (fields.some((field) => !req.files?.[field]?.length))
+				if (required && fields.some((field) => !req.files?.[field]?.length))
 					throw new ApiError(400, 'Missing required file');
 				for (const file of files)
 					if (file.fieldname !== 'videoFile') await validateImage(file);
@@ -215,6 +215,11 @@ export async function storeMedia(entries, save) {
 	const keys = [];
 	try {
 		for (const [prefix, source] of entries) {
+			// Keep the callback arguments aligned when only one image is supplied.
+			if (!source) {
+				keys.push(null);
+				continue;
+			}
 			const file =
 				source.fieldname === 'videoFile' ? source : await prepareImage(source);
 			const key =
@@ -241,7 +246,7 @@ export async function storeMedia(entries, save) {
 		return await save(...keys);
 	} catch (error) {
 		await Promise.allSettled(
-			keys.map((Key) =>
+			keys.filter(Boolean).map((Key) =>
 				s3.send(new DeleteObjectCommand({ Bucket: bucket, Key })),
 			),
 		);
