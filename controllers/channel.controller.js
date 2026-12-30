@@ -1,7 +1,7 @@
 import { db } from '../db.js';
-import { ApiError, id, validAccountName } from '../utils/utils.js';
-import { publicImageUrl, storeMedia } from '../utils/uploads.js';
 import { activeChannel, setSession } from '../utils/session.js';
+import { publicImageUrl, storeMedia } from '../utils/uploads.js';
+import { ApiError, id, validAccountName } from '../utils/utils.js';
 
 function present(channel) {
 	return {
@@ -31,7 +31,7 @@ class ChannelController {
 		const { rows } = await db.query(
 			`SELECT ${fields},
  (SELECT count(*)::int FROM videos WHERE "channelId"=c.id) AS "videosCount"
- FROM channels c WHERE c."userId"=$1 ORDER BY c.id DESC`,
+ FROM channels c WHERE c."userId"=$1 ORDER BY c.id ASC`,
 			[req.session.userId],
 		);
 		res.json(rows.map(present));
