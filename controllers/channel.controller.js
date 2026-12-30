@@ -68,10 +68,16 @@ class ChannelController {
 	}
 	async deleteChannel(req, res) {
 		const { userId, channelId } = req.session;
-		await db.query('DELETE FROM channels WHERE id=$1 AND "userId"=$2', [
-			id(req.params.channelId),
-			userId,
-		]);
+		// Lock in a consistent order so concurrent deletes cannot remove both channels.
+		const { rowCount } = await db.query(
+			`WITH owned AS (
+				SELECT id FROM channels WHERE "userId"=$2 ORDER BY id FOR UPDATE
+			)
+			DELETE FROM channels WHERE id=$1 AND "userId"=$2
+				AND (SELECT count(*) FROM owned) > 1`,
+			[id(req.params.channelId), userId],
+		);
+		if (!rowCount) throw new ApiError(409, 'You must keep at least one channel');
 		setSession(res, req.session, await activeChannel(userId, channelId));
 		res.status(204).end();
 	}

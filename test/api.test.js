@@ -99,6 +99,7 @@ function client() {
 			body: form ? body : JSON.stringify(body),
 		});
 		const data = await response.text();
+		if (status === null) return response.status;
 		assert.equal(
 			response.status,
 			status,
@@ -388,10 +389,20 @@ test('Guest can read public content. Private content and mutations require owner
 	await owner(path, 204, 'DELETE');
 	await owner(channel, 204, 'DELETE');
 	assert.equal((await owner('/auth/check_token')).channelId, initial);
-	await owner('/channels/' + initial, 204, 'DELETE');
-	assert.equal((await owner('/auth/check_token')).channelId, null);
+	await owner('/channels/' + initial, 409, 'DELETE');
+	assert.equal((await owner('/auth/check_token')).channelId, initial);
 	await owner('/auth/sign_out', 204, 'POST');
 	assert.equal(await owner('/auth/check_token'), null);
+});
+
+test('concurrent deletions leave one channel', async () => {
+	const { call, id } = await account('concurrent');
+	const extra = await call('/channels', 201, 'POST', channelForm('extra'));
+	const statuses = await Promise.all(
+		[id, extra.id].map(channelId => call('/channels/' + channelId, null, 'DELETE')),
+	);
+	assert.deepEqual(statuses.sort(), [204, 409]);
+	assert.equal((await call('/me/channels')).length, 1);
 });
 
 test('selection only accepts owned channels and deletion chooses a valid fallback', async () => {
