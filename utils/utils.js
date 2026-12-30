@@ -4,6 +4,13 @@ export function env(name) {
 	return value;
 }
 
+export function validAccountName(value) {
+	if (typeof value !== 'string') return false;
+	const name = value.trim();
+	// Match PostgreSQL char_length, including characters outside the BMP.
+	return name.length > 0 && [...name].length <= 50;
+}
+
 export class ApiError extends Error {
 	constructor(status, message) {
 		super(message);

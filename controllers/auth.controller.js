@@ -1,15 +1,13 @@
 import bcrypt from 'bcrypt';
 import { db } from '../db.js';
-import { ApiError } from '../utils/utils.js';
+import { ApiError, validAccountName } from '../utils/utils.js';
 import { activeChannel, setSession, clearSession } from '../utils/session.js';
 
 class AuthController {
 	async signUp(req, res) {
 		const { login, password, passwordConfirmation, email } = req.body;
 		if (
-			typeof login !== 'string' ||
-			!login.trim() ||
-			login.length > 255 ||
+			!validAccountName(login) ||
 			typeof password !== 'string' ||
 			password.length < 6 ||
 			Buffer.byteLength(password) > 72 ||
@@ -18,7 +16,12 @@ class AuthController {
 		)
 			throw new ApiError(400, 'Invalid registration details');
 		await db.query(
-			'INSERT INTO users (login,password,email) VALUES ($1,$2,$3)',
+			`WITH account AS (
+				INSERT INTO users (login, password, email) VALUES ($1, $2, $3)
+				RETURNING id, login
+			)
+			INSERT INTO channels ("userId", name, description)
+			SELECT id, login, '' FROM account`,
 			[login.trim(), await bcrypt.hash(password, 12), email || null],
 		);
 		res.status(201).json({ message: 'User created successfully' });

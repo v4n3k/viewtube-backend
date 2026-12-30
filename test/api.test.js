@@ -127,22 +127,65 @@ async function account(login) {
 		passwordConfirmation: password,
 	});
 	const session = await call('/auth/sign_in', 200, 'POST', { login, password });
-	assert.equal(session.channelId, null);
+	assert.ok(session.channelId);
+	return { call, id: session.channelId };
+}
+
+function channelForm(name) {
 	const form = new FormData();
-	form.set('name', login);
+	form.set('name', name);
 	form.set('description', 'channel');
 	form.set('userId', '999');
 	form.set('avatarFile', image, 'avatar.png');
 	form.set('bannerFile', image, 'banner.png');
-	const { id } = await call('/channels', 201, 'POST', form);
-	assert.equal((await call('/auth/check_token')).channelId, id);
-	assert.equal((await call('/me/channels'))[0].id, id);
-	return { call, id };
+	return form;
 }
+
+test('migration preserves long names and removes the old channel uniqueness constraint', async () => {
+	const { initializeDatabase } = await import('../db.js');
+	const login = 'x'.repeat(60);
+	await db.query(`ALTER TABLE users DROP CONSTRAINT users_login_length;
+		ALTER TABLE channels DROP CONSTRAINT channels_name_length;
+		ALTER TABLE channels ADD UNIQUE (name)`);
+	const { default: bcrypt } = await import('bcrypt');
+	await db.query(
+		`WITH legacy AS (
+			INSERT INTO users (login, password) VALUES ($1, $2) RETURNING id, login
+		) INSERT INTO channels ("userId", name) SELECT id, login FROM legacy`,
+		[login, await bcrypt.hash('sample-password', 4)],
+	);
+	await initializeDatabase();
+	await initializeDatabase();
+	const call = client();
+	await call('/auth/sign_in', 200, 'POST', { login, password: 'sample-password' });
+	assert.equal((await call('/me/channels'))[0].name, login);
+});
+
+test('registration creates one active channel and applies the same name limit to both forms', async () => {
+	const login = '𐐀'.repeat(50);
+	const { call, id } = await account('  ' + login + '  ');
+	const channels = await call('/me/channels');
+	assert.equal(channels.length, 1);
+	assert.equal(channels[0].id, id);
+	assert.equal(channels[0].name, login);
+	assert.equal(channels[0].description, '');
+	assert.equal(channels[0].avatarUrl, null);
+	assert.equal(channels[0].bannerUrl, null);
+	const password = 'sample-password';
+	const details = { login, password, passwordConfirmation: password };
+	await call('/auth/sign_up', 409, 'POST', details);
+	await call('/auth/sign_up', 400, 'POST', { ...details, login: login + 'x' });
+	await call('/channels', 400, 'POST', channelForm(login + 'x'));
+	await call('/channels', 201, 'POST', channelForm(login));
+	assert.equal((await call('/me/channels')).length, 2);
+});
 
 test('Guest can read public content. Private content and mutations require ownership', async () => {
 	const guest = client();
-	const { call: owner, id } = await account('creator');
+	const { call: owner, id: initial } = await account('creator');
+	const { id } = await owner('/channels', 201, 'POST', channelForm('creator'));
+	assert.equal((await owner('/auth/check_token')).channelId, id);
+	assert.equal((await owner('/me/channels'))[0].id, id);
 	const { call: viewer, id: other } = await account('viewer');
 	const channel = '/channels/' + id;
 	const page = '?page=1&limit=30';
@@ -344,6 +387,8 @@ test('Guest can read public content. Private content and mutations require owner
 	assert.equal((await owner(path)).id, video);
 	await owner(path, 204, 'DELETE');
 	await owner(channel, 204, 'DELETE');
+	assert.equal((await owner('/auth/check_token')).channelId, initial);
+	await owner('/channels/' + initial, 204, 'DELETE');
 	assert.equal((await owner('/auth/check_token')).channelId, null);
 	await owner('/auth/sign_out', 204, 'POST');
 	assert.equal(await owner('/auth/check_token'), null);
@@ -352,11 +397,7 @@ test('Guest can read public content. Private content and mutations require owner
 test('selection only accepts owned channels and deletion chooses a valid fallback', async () => {
 	const { call, id } = await account('switcher');
 	const { call: second } = await account('other');
-	const form = new FormData();
-	form.set('name', 'another channel');
-	form.set('description', 'description');
-	form.set('avatarFile', image, 'avatar.png');
-	form.set('bannerFile', image, 'banner.png');
+	const form = channelForm('another channel');
 	const { id: additional } = await call('/channels', 201, 'POST', form);
 	assert.equal((await call('/auth/check_token')).channelId, additional);
 	await second('/channels/select/' + id, 403, 'POST');
@@ -364,13 +405,26 @@ test('selection only accepts owned channels and deletion chooses a valid fallbac
 	assert.equal((await call('/auth/check_token')).channelId, id);
 	await call('/channels/' + id, 204, 'DELETE');
 	assert.equal((await call('/auth/check_token')).channelId, additional);
+	// Force an insert failure for both registration and media upload.
+	await db.query("CREATE UNIQUE INDEX test_conflict ON channels (name) WHERE name = 'another channel'");
 	const size = objects.size;
-	await call('/channels', 409, 'POST', form);
+	try {
+		await call('/channels', 409, 'POST', form);
+		await call('/auth/sign_up', 409, 'POST', {
+			login: 'another channel',
+			password: 'sample-password',
+			passwordConfirmation: 'sample-password',
+		});
+	} finally {
+		await db.query('DROP INDEX test_conflict');
+	}
 	assert.equal(
 		objects.size,
 		size,
 		'temporary objects are removed when the insert fails',
 	);
+	// Retrying succeeds only if registration rolled back the user too.
+	await account('another channel');
 });
 
 test('session and protected endpoints handle absent or expired cookies', async () => {

@@ -9,12 +9,25 @@ CREATE TABLE IF NOT EXISTS "users" (
 CREATE TABLE IF NOT EXISTS "channels" (
   "id" SERIAL PRIMARY KEY,
   "userId" INTEGER NOT NULL REFERENCES "users"("id") ON DELETE CASCADE,
-  "name" VARCHAR(255) UNIQUE NOT NULL,
+  "name" VARCHAR(255) NOT NULL,
   "description" TEXT,
   "avatarUrl" VARCHAR(255),
   "bannerUrl" VARCHAR(255),
   "createdAt" TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
+
+ALTER TABLE channels DROP CONSTRAINT IF EXISTS channels_name_key;
+
+-- Enforce the limit on new writes without truncating older logins or names.
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'users'::regclass AND conname = 'users_login_length') THEN
+    ALTER TABLE users ADD CONSTRAINT users_login_length CHECK (char_length(login) <= 50) NOT VALID;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'channels'::regclass AND conname = 'channels_name_length') THEN
+    ALTER TABLE channels ADD CONSTRAINT channels_name_length CHECK (char_length(name) <= 50) NOT VALID;
+  END IF;
+END $$;
 
 CREATE TABLE IF NOT EXISTS "videos" (
   "id" SERIAL PRIMARY KEY,

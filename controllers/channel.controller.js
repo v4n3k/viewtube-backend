@@ -1,5 +1,5 @@
 import { db } from '../db.js';
-import { ApiError, id } from '../utils/utils.js';
+import { ApiError, id, validAccountName } from '../utils/utils.js';
 import { publicImageUrl, storeMedia } from '../utils/uploads.js';
 import { activeChannel, setSession } from '../utils/session.js';
 
@@ -40,9 +40,7 @@ class ChannelController {
 		const { userId } = req.session;
 		const { name, description } = req.body;
 		if (
-			typeof name !== 'string' ||
-			!name.trim() ||
-			name.length > 100 ||
+			!validAccountName(name) ||
 			typeof description !== 'string' ||
 			!description.trim() ||
 			description.length > 1000
