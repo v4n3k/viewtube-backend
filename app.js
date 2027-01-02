@@ -1,3 +1,4 @@
+import { router as search } from './routes/search.routes.js';
 import cookieParser from 'cookie-parser';
 import cors from 'cors';
 import express from 'express';
@@ -36,6 +37,7 @@ export function createApp() {
 		cookieParser(),
 		readSession,
 		auth,
+		search,
 		videos,
 		channels,
 		comments,

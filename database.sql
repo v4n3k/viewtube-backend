@@ -117,3 +117,38 @@ CREATE TABLE IF NOT EXISTS "watchLater" (
   "createdAt" TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY ("channelId", "videoId")
 );
+
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+
+CREATE OR REPLACE FUNCTION vt_fold(value text) RETURNS text
+LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
+ SELECT replace(lower(coalesce(value,'') COLLATE "und-x-icu"), 'ё','е')
+$$;
+
+-- Use a common alphabet for fuzzy matching, including on C-locale clusters.
+CREATE OR REPLACE FUNCTION vt_roman(value text) RETURNS text
+LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
+ SELECT translate(replace(replace(replace(replace(replace(replace(replace(replace(
+ vt_fold(value),'щ','shch'),'ш','sh'),'ч','ch'),'ж','zh'),'х','kh'),'ц','ts'),'ю','yu'),'я','ya'),
+ 'абвгдезийклмнопрстуфыэьъ','abvgdeziyklmnoprstufye')
+$$;
+
+CREATE OR REPLACE FUNCTION vt_words(value text) RETURNS tsvector
+LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
+ SELECT to_tsvector('pg_catalog.russian'::regconfig,vt_fold(value) COLLATE "und-x-icu")
+$$;
+
+CREATE INDEX IF NOT EXISTS videos_search_title ON videos USING gin(vt_roman(title) gin_trgm_ops) WHERE visibility='public';
+CREATE INDEX IF NOT EXISTS videos_search_words ON videos USING gin(vt_words(title)) WHERE visibility='public';
+CREATE INDEX IF NOT EXISTS videos_search_description_trgm ON videos USING gin(vt_roman(description) gin_trgm_ops) WHERE visibility='public';
+CREATE INDEX IF NOT EXISTS videos_search_description ON videos USING gin(vt_words(description)) WHERE visibility='public';
+CREATE INDEX IF NOT EXISTS channels_search_name ON channels USING gin(vt_roman(name) gin_trgm_ops);
+CREATE INDEX IF NOT EXISTS channels_search_words ON channels USING gin(vt_words(name));
+
+CREATE TABLE IF NOT EXISTS search_history (
+ id SERIAL PRIMARY KEY,
+ user_id integer NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+ term varchar(255) NOT NULL,
+ searched_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS search_history_term ON search_history(user_id,vt_fold(term));

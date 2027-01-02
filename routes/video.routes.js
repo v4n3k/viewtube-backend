@@ -5,7 +5,7 @@ import { ownChannel, ownVideo, readableVideo } from '../utils/session.js';
 import { uploadFiles } from '../utils/uploads.js';
 
 export const router = express.Router();
-router.get('/videos', route(video.getRecommendedVideos));
+router.get('/videos', route(video.getPublicVideos));
 router.get('/videos/:videoId', route(video.getVideoById));
 router.get('/channels/:channelId/videos', route(video.getVideosByChannelId));
 router.get(

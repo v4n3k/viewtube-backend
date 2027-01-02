@@ -1,6 +1,6 @@
-import { extractAccentColor } from '../utils/accentColor.js';
 import { db } from '../db.js';
-import { ApiError, id, pagination } from '../utils/utils.js';
+import { extractAccentColor } from '../utils/accentColor.js';
+import { searchPlan } from '../utils/search.js';
 import {
 	fastStart,
 	mediaUrl,
@@ -8,6 +8,7 @@ import {
 	storeMedia,
 	videoDuration,
 } from '../utils/uploads.js';
+import { ApiError, id, pagination } from '../utils/utils.js';
 
 const publicOnly = "v.visibility='public'";
 const likesCountField = `(SELECT count(*)::int FROM "videoReactions" WHERE "videoId"=v.id AND "reactionType"='like') AS "likesCount"`;
@@ -30,10 +31,15 @@ function previewUrl(video) {
 async function listVideos(
 	req,
 	res,
-	{ join = '', where = publicOnly, order = newestFirst, mine = false } = {},
+	{
+		join = '',
+		where = publicOnly,
+		order = newestFirst,
+		mine = false,
+		params = req.params.channelId ? [id(req.params.channelId)] : [],
+	} = {},
 ) {
 	const { page, limit, offset } = pagination(req.query);
-	const params = req.params.channelId ? [id(req.params.channelId)] : [];
 	const from = `FROM videos v JOIN channels c ON c.id=v."channelId" ${join} WHERE ${where}`;
 	const count = await db.query('SELECT count(*)::int AS total ' + from, params);
 	const totalItems = count.rows[0].total;
@@ -64,8 +70,9 @@ async function listVideos(
 }
 
 class VideoController {
-	getRecommendedVideos(req, res) {
-		return listVideos(req, res);
+	getPublicVideos(req, res) {
+		if (req.query.q === undefined) return listVideos(req, res);
+		return listVideos(req, res, searchPlan(req.query, true));
 	}
 	getVideosByChannelId(req, res) {
 		const order = channelVideoOrders.get(req.query.sort ?? 'new');

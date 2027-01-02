@@ -522,6 +522,45 @@ test('public channel videos are sorted before pagination', async () => {
 	await guest(path + '&page=1&sort=unknown', 400);
 });
 
+test('public search ranks literal, case-insensitive matches before pagination', async () => {
+	const { id, call } = await account('searcher');
+	await db.query(
+		`INSERT INTO channels ("userId", name)
+		 SELECT "userId", unnest(ARRAY['Канал про Лес', 'Лес']) FROM channels WHERE id=$1`,
+		[id],
+	);
+	await db.query(
+		`INSERT INTO videos ("channelId", title, description, "videoUrl", "accentColor", visibility)
+		 VALUES ($1,'Лес',NULL,'clip','#808080','public'),
+		        ($1,'Лес зимой','100%_','clip','#808080','public'),
+		        ($1,'Прогулка','В лесу','clip','#808080','public'),
+		        ($1,'Лес ночью','Лес','clip','#808080','private')`,
+		[id],
+	);
+	const guest = client();
+	const videos = '/videos?q=%20лЕС%20&limit=2&page=';
+	const first = await guest(videos + '1');
+	assert.equal(first.totalItems, 3);
+	assert.equal(first.totalPages, 2);
+	assert.deepEqual(first.items.map(v => v.title), ['Лес', 'Лес зимой']);
+	assert.deepEqual((await call(videos + '2')).items.map(v => v.title), ['Прогулка']);
+	const literal = await guest('/videos?q=%25_&page=1&limit=10');
+	assert.deepEqual(literal.items.map(v => v.title), ['Лес зимой']);
+	const channels = '/channels?q=лес&limit=1&page=';
+	const result = await guest(channels + '1');
+	assert.equal(result.totalItems, 2);
+	assert.equal(result.items[0].name, 'Лес');
+	assert.equal(result.items[0].subscribersCount, 0);
+	assert.equal(result.items[0].avatarUrl, null);
+	assert.equal((await guest(channels + '2')).items[0].name, 'Канал про Лес');
+	for (const resource of ['videos', 'channels']) {
+		const path = '/' + resource + '?page=1&limit=10&q=';
+		assert.equal((await guest(path + 'missing-search-term')).totalItems, 0);
+		await guest(path + '%20', 400);
+		await guest(path + 'one&q=two', 400);
+	}
+});
+
 test('migration invalidates legacy colors once and preserves calculated accents on restart', async () => {
 	const { initializeDatabase } = await import('../db.js');
 	const { id } = await account('migration');
@@ -596,4 +635,55 @@ test('FFmpeg fast start moves the MP4 index before media data', async (context) 
 	await writeFile(path, Buffer.concat([header, data, index]));
 	await fastStart({ path, mimetype: 'video/mp4' });
 	assert.deepEqual(await readFile(path), Buffer.concat([header, index, data]));
+});
+
+test('smart search and history respect public and account boundaries', async () => {
+	const { id, call } = await account('smartsearch');
+	const other = (await account('othersearch')).call;
+	await db.query(
+		`INSERT INTO videos ("channelId",title,"videoUrl","accentColor",visibility)
+	SELECT $1,title,'clip','#808080','public' FROM unnest(ARRAY['Minecraft survival','Уроки JavaScript','Обзор нового iPhone','Привет','Машины','Москва','Книгами']) title`,
+		[id],
+	);
+	const guest = client();
+	for (const [q, title] of Object.entries({
+		майнкрафт: 'Minecraft survival',
+		minecrfat: 'Minecraft survival',
+		'js уроки': 'Уроки JavaScript',
+		'новый айфон': 'Обзор нового iPhone',
+		ghbdtn: 'Привет',
+		авто: 'Машины',
+		moskva: 'Москва',
+		книги: 'Книгами',
+	})) {
+		const results = await guest(
+			'/videos?page=1&limit=10&q=' + encodeURIComponent(q),
+		);
+		assert.equal(results.items[0]?.title, title, q);
+	}
+	assert.equal(
+		(await guest('/search/suggestions?q=майнкр')).videos[0].title,
+		'Minecraft survival',
+	);
+	assert.equal(
+		(await guest('/videos?page=1&limit=10&literal=1&q=minecrfat')).totalItems,
+		0,
+	);
+	const hints = await guest('/search/suggestions?q=mine');
+	assert.equal(hints.videos[0].title, 'Minecraft survival');
+	assert.ok(
+		!(await guest('/search/suggestions?q=лес')).videos.some(
+			v => v.title === 'Лес ночью',
+		),
+	);
+	const path = '/search/history';
+	await guest(path, 401);
+	for (const term of ['Minecraft', 'minecraft'])
+		await call(path, 204, 'POST', { term });
+	const history = await call(path);
+	assert.equal(history.length, 1);
+	await other(path + '/' + history[0].id, 204, 'DELETE');
+	assert.deepEqual(await call(path), history);
+	await call(path, 204, 'DELETE');
+	assert.deepEqual(await call(path), []);
 });

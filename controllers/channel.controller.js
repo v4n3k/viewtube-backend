@@ -1,7 +1,8 @@
 import { db } from '../db.js';
 import { activeChannel, setSession } from '../utils/session.js';
 import { publicImageUrl, storeMedia } from '../utils/uploads.js';
-import { ApiError, id, validAccountName } from '../utils/utils.js';
+import { ApiError, id, pagination, validAccountName } from '../utils/utils.js';
+import { searchPlan } from '../utils/search.js';
 
 function present(channel) {
 	return {
@@ -10,10 +11,34 @@ function present(channel) {
 		bannerUrl: publicImageUrl('banners', channel.id, channel.bannerUrl),
 	};
 }
-const fields = `c.id,c.name,c.description,c."avatarUrl",c."bannerUrl",c."createdAt",
+const overview = `c.id,c.name,c."avatarUrl",
  (SELECT count(*)::int FROM subscriptions WHERE "subscribedToChannelId"=c.id) AS "subscribersCount"`;
+const fields = `${overview},c.description,c."bannerUrl",c."createdAt"`;
 
 class ChannelController {
+	async searchChannels(req, res) {
+		const {params, where, order} = searchPlan(req.query, false);
+		const { page, limit, offset } = pagination(req.query);
+		const from = `FROM channels c WHERE ${where}`;
+		const count = await db.query('SELECT count(*)::int AS total ' + from, params);
+		const totalItems = count.rows[0].total;
+		const { rows } = await db.query(
+			`SELECT ${overview} ${from}
+			 ORDER BY ${order}
+			 LIMIT $${params.length+1} OFFSET $${params.length+2}`,
+			[...params, limit, offset],
+		);
+		res.json({
+			items: rows.map(channel => ({
+				...channel,
+				avatarUrl: publicImageUrl('avatars', channel.id, channel.avatarUrl),
+			})),
+			currentPage: page,
+			totalPages: Math.ceil(totalItems / limit),
+			totalItems,
+		});
+	}
+
 	async getChannelById(req, res) {
 		const {
 			rows: [channel],
