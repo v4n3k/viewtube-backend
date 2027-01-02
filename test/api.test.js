@@ -345,11 +345,13 @@ test('Guest can read public content. Private content and mutations require owner
 	const liked = await viewer(path);
 	assert.equal(liked.isLiked, true);
 	assert.equal(liked.likesCount, 1);
+	assert.equal((await owner(channel + '/my-videos' + page)).items[0].likesCount, 1);
 	const guestDetail = await guest(path);
 	assert.equal(guestDetail.isLiked, false);
 	assert.equal(guestDetail.likesCount, 1);
 	await viewer(my + path + '/dislike', 204, 'POST');
 	assert.equal((await guest(path)).likesCount, 0);
+	assert.equal((await owner(channel + '/my-videos' + page)).items[0].likesCount, 0);
 	await viewer(my + path + '/like', 204, 'POST');
 	await viewer('/subscriptions', 201, 'POST', {
 		subscriberChannelId: other,

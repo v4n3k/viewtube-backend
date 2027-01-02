@@ -10,6 +10,7 @@ import {
 } from '../utils/uploads.js';
 
 const publicOnly = "v.visibility='public'";
+const likesCountField = `(SELECT count(*)::int FROM "videoReactions" WHERE "videoId"=v.id AND "reactionType"='like') AS "likesCount"`;
 const newestFirst = 'v."createdAt" DESC, v.id DESC';
 const channelVideoOrders = new Map([
 	['new', newestFirst],
@@ -37,7 +38,7 @@ async function listVideos(
 	const count = await db.query('SELECT count(*)::int AS total ' + from, params);
 	const totalItems = count.rows[0].total;
 	const extra = mine
-		? ', (SELECT count(*)::int FROM comments cm WHERE cm."videoId"=v.id) AS "commentsCount"'
+		? `, ${likesCountField}, (SELECT count(*)::int FROM comments cm WHERE cm."videoId"=v.id) AS "commentsCount"`
 		: '';
 	const { rows } = await db.query(
 		`SELECT ${listFields}${extra} ${from} ORDER BY ${order} LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
@@ -106,7 +107,7 @@ class VideoController {
 			rows: [row],
 		} = await db.query(
 			`SELECT ${listFields},v."videoUrl",v."allowComments",
- (SELECT count(*)::int FROM "videoReactions" WHERE "videoId"=v.id AND "reactionType"='like') AS "likesCount",
+ ${likesCountField},
  (SELECT count(*)::int FROM subscriptions WHERE "subscribedToChannelId"=c.id) AS "subscribersCount",
  EXISTS(SELECT 1 FROM subscriptions WHERE "subscriberChannelId"=$2 AND "subscribedToChannelId"=c.id) AS "isSubscribed",
  EXISTS(SELECT 1 FROM "watchLater" WHERE "channelId"=$2 AND "videoId"=v.id) AS "isSaved",
