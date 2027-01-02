@@ -10,6 +10,12 @@ import {
 } from '../utils/uploads.js';
 
 const publicOnly = "v.visibility='public'";
+const newestFirst = 'v."createdAt" DESC, v.id DESC';
+const channelVideoOrders = new Map([
+	['new', newestFirst],
+	['popular', 'v.views DESC NULLS LAST, ' + newestFirst],
+	['old', 'v."createdAt" ASC, v.id ASC'],
+]);
 const listFields = `v.id,v.title,v.description,v."previewUrl",COALESCE(v."accentColor",'#808080') AS "accentColor",v.duration,v.views,v."createdAt",v.visibility,
  c.id AS "channelId",c.name AS "channelName",c."avatarUrl" AS "channelAvatar"`;
 
@@ -23,7 +29,7 @@ function previewUrl(video) {
 async function listVideos(
 	req,
 	res,
-	{ join = '', where = publicOnly, order = 'v."createdAt"', mine = false } = {},
+	{ join = '', where = publicOnly, order = newestFirst, mine = false } = {},
 ) {
 	const { page, limit, offset } = pagination(req.query);
 	const params = req.params.channelId ? [id(req.params.channelId)] : [];
@@ -34,7 +40,7 @@ async function listVideos(
 		? ', (SELECT count(*)::int FROM comments cm WHERE cm."videoId"=v.id) AS "commentsCount"'
 		: '';
 	const { rows } = await db.query(
-		`SELECT ${listFields}${extra} ${from} ORDER BY ${order} DESC,v.id DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+		`SELECT ${listFields}${extra} ${from} ORDER BY ${order} LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
 		[...params, limit, offset],
 	);
 	const items = await Promise.all(
@@ -61,7 +67,9 @@ class VideoController {
 		return listVideos(req, res);
 	}
 	getVideosByChannelId(req, res) {
-		return listVideos(req, res, { where: publicOnly + ' AND c.id=$1' });
+		const order = channelVideoOrders.get(req.query.sort ?? 'new');
+		if (!order) throw new ApiError(400, 'Invalid video sort');
+		return listVideos(req, res, { where: publicOnly + ' AND c.id=$1', order });
 	}
 	getMyVideos(req, res) {
 		return listVideos(req, res, { where: 'c.id=$1', mine: true });
@@ -76,20 +84,20 @@ class VideoController {
 		return listVideos(req, res, {
 			join: 'JOIN "watchLater" w ON w."videoId"=v.id',
 			where: publicOnly + ' AND w."channelId"=$1',
-			order: 'w."createdAt"',
+			order: 'w."createdAt" DESC, v.id DESC',
 		});
 	}
 	getHistoryVideosByChannelId(req, res) {
 		return listVideos(req, res, {
 			join: 'JOIN (SELECT "videoId",MAX("watchedAt") AS last_seen FROM "watchHistory" WHERE "channelId"=$1 GROUP BY "videoId") h ON h."videoId"=v.id',
-			order: 'h.last_seen',
+			order: 'h.last_seen DESC, v.id DESC',
 		});
 	}
 	getLikedVideosByChannelId(req, res) {
 		return listVideos(req, res, {
 			join: 'JOIN "videoReactions" r ON r."videoId"=v.id',
 			where: publicOnly + ` AND r."channelId"=$1 AND r."reactionType"='like'`,
-			order: 'r."createdAt"',
+			order: 'r."createdAt" DESC, v.id DESC',
 		});
 	}
 

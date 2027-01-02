@@ -492,6 +492,31 @@ test('session and protected endpoints handle absent or expired cookies', async (
 	assert.match(result.headers.get('set-cookie'), /Expires=Thu, 01 Jan 1970/);
 });
 
+test('public channel videos are sorted before pagination', async () => {
+	const { id } = await account('sorting');
+	await db.query(
+		`INSERT INTO videos ("channelId", title, "videoUrl", "accentColor", views, "createdAt", visibility)
+		 VALUES ($1,'First','clip','#808080',10,'2025-01-01','public'),
+		        ($1,'Popular','clip','#808080',50,'2025-01-02','public'),
+		        ($1,'Latest','clip','#808080',10,'2025-01-03','public'),
+		        ($1,'Hidden','clip','#808080',90,'2025-01-04','private')`,
+		[id],
+	);
+	const guest = client();
+	const path = `/channels/${id}/videos?limit=2`;
+	const titles = async (sort, page = 1) => {
+		const result = await guest(`${path}&page=${page}${sort ? '&sort=' + sort : ''}`);
+		assert.equal(result.totalItems, 3);
+		return result.items.map(video => video.title);
+	};
+	assert.deepEqual(await titles(), ['Latest', 'Popular']);
+	assert.deepEqual(await titles('new'), ['Latest', 'Popular']);
+	assert.deepEqual(await titles('popular'), ['Popular', 'Latest']);
+	assert.deepEqual(await titles('popular', 2), ['First']);
+	assert.deepEqual(await titles('old'), ['First', 'Popular']);
+	await guest(path + '&page=1&sort=unknown', 400);
+});
+
 test('migration invalidates legacy colors once and preserves calculated accents on restart', async () => {
 	const { initializeDatabase } = await import('../db.js');
 	const { id } = await account('migration');
