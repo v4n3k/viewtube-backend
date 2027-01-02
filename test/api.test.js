@@ -225,7 +225,10 @@ test('Guest can read public content. Private content and mutations require owner
 	const { call: owner, id: initial } = await account('creator');
 	const { id } = await owner('/channels', 201, 'POST', channelForm('creator'));
 	assert.equal((await owner('/auth/check_token')).channelId, id);
-	assert.equal((await owner('/me/channels'))[0].id, id);
+	assert.deepEqual(
+		(await owner('/me/channels')).map((channel) => channel.id),
+		[initial, id],
+	);
 	const { call: viewer, id: other } = await account('viewer');
 	const channel = '/channels/' + id;
 	const page = '?page=1&limit=30';
